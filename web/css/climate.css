@@ -1,0 +1,441 @@
+/* 独立气候快照面板：复用工作台的暗色变量，不修改全局布局。 */
+#climate-view { position: absolute; inset: 0; z-index: 18; overflow-y: auto;
+  background: var(--bg-panel, #171a22); }
+#climate-view[hidden] { display: none; }
+.mode-edit #climate-view, .mode-live #climate-view { display: none; }
+#btn-climate:disabled { opacity: .35; cursor: default; }
+.climate-panel {
+  --climate-cold: #7aa2e8;
+  --climate-warm: #e8967a;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  width: 100%;
+  min-width: 0;
+  padding: 14px;
+  overflow: hidden;
+  color: var(--text, #d8dbe4);
+  background: var(--bg-panel, #171a22);
+  font-family: var(--font, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.climate-panel[hidden],
+.climate-error[hidden],
+.climate-empty[hidden] {
+  display: none !important;
+}
+
+.climate-head {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-soft, #232837);
+}
+
+.climate-title-box {
+  min-width: 0;
+}
+
+.climate-eyebrow {
+  margin-bottom: 3px;
+  color: var(--text-faint, #6b7186);
+  font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
+  font-size: 9px;
+  letter-spacing: 1.5px;
+}
+
+.climate-title {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  margin: 0;
+  color: var(--text, #d8dbe4);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: .3px;
+  line-height: 1.35;
+}
+
+.climate-title-separator {
+  flex: none;
+  color: var(--text-faint, #6b7186);
+  font-weight: 400;
+}
+
+.climate-body-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--accent, #e8967a);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.climate-subtitle {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--text-faint, #6b7186);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.climate-diagnostics {
+  display: grid;
+  gap: 5px;
+  padding: 10px;
+  border: 1px solid var(--border-soft, #232837);
+  border-radius: 5px;
+  color: var(--text-faint, #9aa0b4);
+  background: rgba(255, 255, 255, .018);
+  font-size: 10px;
+}
+
+.climate-diagnostic-line { overflow-wrap: anywhere; }
+
+.climate-state {
+  flex: none;
+  max-width: 38%;
+  padding: 3px 8px;
+  overflow: hidden;
+  color: var(--text-dim, #9aa0b4);
+  background: var(--bg-elev, #1d212b);
+  border: 1px solid var(--border, #2a2f3d);
+  border-radius: 999px;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.climate-state.is-ready {
+  color: var(--green, #8fd0a0);
+  background: rgba(143, 208, 160, .08);
+  border-color: rgba(143, 208, 160, .35);
+}
+
+.climate-state.is-busy {
+  color: var(--blue, #7aa2e8);
+  background: rgba(122, 162, 232, .09);
+  border-color: rgba(122, 162, 232, .35);
+}
+
+.climate-state.is-error {
+  color: #e87a7a;
+  background: rgba(232, 122, 122, .08);
+  border-color: rgba(232, 122, 122, .4);
+}
+
+.climate-toolbar {
+  display: flex;
+  flex: none;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.climate-variable-label {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-dim, #9aa0b4);
+  font-size: 10px;
+}
+
+.climate-variable {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 30px 7px 10px;
+  color: var(--text, #d8dbe4);
+  background: var(--bg-elev, #1d212b);
+  border: 1px solid var(--border, #2a2f3d);
+  border-radius: 7px;
+  outline: none;
+  font: 12px var(--font, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif);
+  cursor: pointer;
+}
+
+.climate-variable:hover {
+  background: var(--bg-hover, #232836);
+}
+
+.climate-variable:focus-visible,
+.climate-refresh:focus-visible {
+  border-color: var(--accent-dim, #b06a52);
+  outline: 2px solid var(--accent-soft, rgba(232, 150, 122, .14));
+  outline-offset: 1px;
+}
+
+.climate-variable:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.climate-refresh {
+  flex: none;
+  min-height: 33px;
+  padding: 6px 12px;
+  color: #221510;
+  background: linear-gradient(135deg, #ef9f80, #dd7f5e);
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font: 600 11px var(--font, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter .15s, opacity .15s;
+}
+
+.climate-refresh:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.climate-refresh:disabled {
+  opacity: .38;
+  cursor: default;
+  filter: none;
+}
+
+.climate-readout {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  color: var(--text-faint, #6b7186);
+  font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
+  font-size: 9.5px;
+}
+
+.climate-grid-readout,
+.climate-time-readout {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.climate-time-readout {
+  color: var(--text-dim, #9aa0b4);
+}
+
+.climate-map-wrap {
+  position: relative;
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  background: #0c0f15;
+  border: 1px solid var(--border-soft, #232837);
+  border-radius: 9px;
+}
+
+.climate-map {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  background: #0c0f15;
+  image-rendering: pixelated;
+}
+
+.climate-empty {
+  position: absolute;
+  inset: 27px 0 47px;
+  display: grid;
+  place-items: center;
+  padding: 20px 28px;
+  color: var(--text-dim, #9aa0b4);
+  background: rgba(12, 15, 21, .46);
+  font-size: 11px;
+  line-height: 1.7;
+  text-align: center;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.climate-empty.is-error {
+  color: #e87a7a;
+}
+
+.climate-legend {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 9px 10px 8px;
+  background: var(--bg-elev, #1d212b);
+  border: 1px solid var(--border-soft, #232837);
+  border-radius: 8px;
+}
+
+.climate-legend-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.climate-legend-name {
+  color: var(--text-dim, #9aa0b4);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.climate-legend-unit {
+  color: var(--text-faint, #6b7186);
+  font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
+  font-size: 9px;
+}
+
+.climate-colorbar {
+  display: block;
+  width: 100%;
+  height: 14px;
+  background: var(--bg-hover, #232836);
+  border: 1px solid rgba(154, 160, 180, .22);
+  border-radius: 4px;
+}
+
+.climate-legend-values {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-dim, #9aa0b4);
+  font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
+  font-size: 9px;
+}
+
+.climate-legend-values span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.climate-interpolation-note,
+.climate-statistics-note,
+.climate-boundary-note {
+  color: var(--text-faint, #6b7186);
+  font-size: 9.5px;
+  line-height: 1.55;
+}
+
+.climate-stats {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.climate-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 9px;
+  background: var(--bg-elev, #1d212b);
+  border: 1px solid var(--border-soft, #232837);
+  border-radius: 8px;
+}
+
+.climate-stat-label {
+  overflow: hidden;
+  color: var(--text-faint, #6b7186);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.climate-stat-value {
+  overflow: hidden;
+  color: var(--text, #d8dbe4);
+  font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.climate-stat:first-child .climate-stat-value {
+  color: var(--accent, #e8967a);
+}
+
+.climate-statistics-note {
+  margin-top: -6px;
+}
+
+.climate-status {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-soft, #232837);
+}
+
+.climate-status-line {
+  color: var(--text-dim, #9aa0b4);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.climate-sequence-line {
+  color: var(--text-faint, #6b7186);
+  font-family: var(--mono, "Cascadia Mono", Consolas, monospace);
+  font-size: 9px;
+  overflow-wrap: anywhere;
+}
+
+.climate-error {
+  padding: 6px 8px;
+  color: #e87a7a;
+  background: rgba(232, 122, 122, .07);
+  border-left: 2px solid #e87a7a;
+  border-radius: 3px;
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 430px) {
+  .climate-panel {
+    gap: 9px;
+    padding: 10px;
+  }
+
+  .climate-title {
+    font-size: 15px;
+  }
+
+  .climate-toolbar {
+    align-items: stretch;
+    gap: 7px;
+  }
+
+  .climate-refresh {
+    align-self: flex-end;
+    padding-inline: 9px;
+  }
+
+  .climate-stats {
+    gap: 5px;
+  }
+
+  .climate-stat {
+    padding: 7px 6px;
+  }
+
+  .climate-stat-value {
+    font-size: 9.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .climate-refresh {
+    transition: none;
+  }
+}

@@ -37,9 +37,10 @@ class EvolutionJob:
       - cancel and speed change are allowed ONLY while paused."""
 
     def __init__(self, ws, world_path, duration_days: float,
-                 speed_days_per_s: float):
+                 speed_days_per_s: float, climate=None):
         self.ws = ws
         self.world_path = Path(world_path)
+        self.climate = climate
         t0_days = ws.sim.t_s / DAY
         self.start_days = t0_days
         self.end_days = t0_days + float(duration_days)
@@ -83,13 +84,20 @@ class EvolutionJob:
         return 0.0 if span <= 0 else min(1.0, (self.done_days - self.start_days) / span)
 
     def status(self) -> dict:
-        return {"state": self.state, "progress": self.progress,
-                "start_days": self.start_days, "done_days": self.done_days,
-                "end_days": self.end_days, "speed": self.speed,
-                "world": self.world_path.stem, "error": self.error}
+        out = {"state": self.state, "progress": self.progress,
+               "start_days": self.start_days, "done_days": self.done_days,
+               "end_days": self.end_days, "speed": self.speed,
+               "world": self.world_path.stem, "error": self.error}
+        if self.climate is not None:
+            out["climate"] = self.climate.status()
+        return out
 
     # --------------------------------------------------------------- run
     def start(self) -> threading.Thread:
+        if self.climate is not None:
+            if self.climate.state == "recovery_required":
+                raise RuntimeError(self.climate.error or "climate recovery required")
+            self.climate.start()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="o2xygen-evolution")
         self._thread.start()
@@ -153,6 +161,10 @@ class EvolutionJob:
                     self._expected_days = t_to / DAY
                     self._debt_days -= owe_days
                 self.done_days = ws.sim.t_s / DAY
+                if self.climate is not None:
+                    # Journal only real completed N-body intervals.  The
+                    # worker cannot see this pending snapshot until autosave.
+                    self.climate.after_chunk(ws.state_at(None))
                 if time.time() >= next_save:
                     self._autosave()
                     next_save = time.time() + AUTOSAVE_INTERVAL_S
@@ -160,11 +172,20 @@ class EvolutionJob:
                 if self.state == "running":
                     self._autosave()          # final save on completion
                     self.state = "done"
+                    if self.climate is not None:
+                        self.climate.finish()
         except Exception as e:                # pragma: no cover
             self.error = str(e)
+            if self.climate is not None:
+                self.climate.rollback()
+                self.climate.finish()
             with self._ctl:
                 self.state = "error"
 
     def _autosave(self):
         snap = self.ws.snapshot_for_save()
         world_mod.save_world(snap, self.world_path)
+        if self.climate is not None:
+            # Publish only after the world save succeeded.  Pending snapshots
+            # after a failed save never become visible to the native worker.
+            self.climate.commit_through()

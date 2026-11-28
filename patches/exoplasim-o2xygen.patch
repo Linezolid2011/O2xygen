@@ -1,0 +1,415 @@
+--- a/exoplasim/__init__.py
++++ b/exoplasim/__init__.py
+@@ -5,6 +5,7 @@
+ import os
+ import sys
+ import subprocess
++import shutil
+ import numpy as np
+ import glob
+ import exoplasim.gcmt 
+@@ -64,7 +65,7 @@
+ def compile_pyfft():
+     '''Compile or recompile the pyfft libraries. Requires meson, ninja, gfortran, and gcc.'''
+     
+-    sourcedir = "/".join(__file__.split("/")[:-1]) #Get the absolute path for the module
++    sourcedir = os.path.dirname(__file__) # Native path on POSIX and Windows
+     print(sourcedir)
+      
+     try:
+@@ -389,7 +390,7 @@
+         if self.extension not in pyburn.SUPPORTED:
+             raise Exception("Unsupported output format detected. Supported formats are:\n\t\n\t%s"%("\n\t".join(pyburn.SUPPORTED)))
+         
+-        sourcedir = "/".join(__file__.split("/")[:-1]) #Get the absolute path for the module
++        sourcedir = os.path.dirname(__file__) # Absolute, native-platform path
+         
+         if not os.path.isfile(sourcedir+"/firstrun") or not os.path.isfile(sourcedir+"/most_compiler")\
+             or not os.path.isfile(sourcedir+"/most_compiler_mpi"): #This means we haven't run yet, and have some post-install work to do
+@@ -503,16 +504,16 @@
+             if hyperthreading and "--use-hwthread-cpus" not in self._exec:
+                 self._exec += "--use-hwthread-cpus "
+         else:
+-            self._exec = "./"
++            self._exec = "" if platform.system() == "Windows" else "./"
+         self.layers = layers
+         
+         self.odir = os.getcwd()
+-        if workdir[0]!="/":
+-            workdir = self.odir+"/"+workdir
++        if not os.path.isabs(workdir):
++            workdir = os.path.join(self.odir, workdir)
+         self.workdir = workdir
+-        if os.path.isfile(self.workdir): #Linux can't have file and directory of same name
++        if os.path.isfile(self.workdir): # A file cannot be the working directory
+             self.workdir += "_dir"
+-        os.system("mkdir %s/"%self.workdir)
++        os.makedirs(self.workdir, exist_ok=True)
+         self.currentyear=inityear
+         
+         # Depending on how the user has entered the resolution, set the appropriate number
+@@ -572,6 +573,8 @@
+             source = "%s/plasim/run"%sourcedir
+         
+         self.executable = source+"/most_plasim_t%d_l%d_p%d.x"%(self.nsp,self.layers,ncpus)
++        if platform.system() == "Windows" and os.path.exists(self.executable + ".exe"):
++            self.executable += ".exe"
+         
+         #if self.burn7:
+             #burnsource = "%s/postprocessor"%sourcedir
+@@ -595,12 +598,12 @@
+                     extraflags+" &&"+
+                     "cd $cwd")
+         
+-        os.system("cp %s/* %s/"%(source,self.workdir))
++        shutil.copytree(source, self.workdir, dirs_exist_ok=True)
+         #if self.burn7:
+             #os.system("cp %s/burn7.x %s/"%(burnsource,self.workdir))
+         
+         #Copy the executable to the working directory, and then CD there
+-        os.system("cp %s %s"%(self.executable,self.workdir))
++        shutil.copy2(self.executable, self.workdir)
+         #os.chdir(self.workdir)
+         
+         self.executable = self.executable.split("/")[-1] #Strip off all the preceding path
+@@ -1137,6 +1140,16 @@
+                     
+                 self.currentyear += 1
+             except Exception as e:
++                # Preserve MPI/Fortran output even when check=True used capture_output.
++                # Otherwise a native crash loses the only scientific error log.
++                native_out = getattr(e, "stdout", None)
++                native_err = getattr(e, "stderr", None)
++                if native_out is not None or native_err is not None:
++                    with open("native_error.log", "ab") as native_log:
++                        native_log.write(native_out if isinstance(native_out, bytes)
++                                         else str(native_out or "").encode())
++                        native_log.write(native_err if isinstance(native_err, bytes)
++                                         else str(native_err or "").encode())
+                 if self.crashtolerant and self.currentyear>=10:
+                     print(self.currentyear,e)
+                     self.currentyear-=10
+@@ -2662,10 +2675,11 @@
+             self._edit_namelist("plasim_namelist","DAMPSP","%f"%top_restoretime)
+         self.top_restoretime = top_restoretime
+         
++        restart_target = os.path.join(self.workdir, "plasim_restart")
+         if restartfile:
+-            os.system("cp %s %s/plasim_restart"%(restartfile,self.workdir))
+-        else:
+-            os.system("rm %s/plasim_restart"%self.workdir)
++            shutil.copy2(restartfile, restart_target)
++        elif os.path.exists(restart_target):
++            os.remove(restart_target)
+         self.restartfile=restartfile
+         
+         if gravity is None:
+@@ -3438,10 +3452,11 @@
+                 self._edit_namelist("plasim_namelist","DTTL",str(self.tlcontrast))
+             if key=="restartfile":
+                 self.restartfile=value
++                restart_target = os.path.join(self.workdir, "plasim_restart")
+                 if self.restartfile:
+-                    os.system("cp %s %s/plasim_restart"%(self.restartfile,self.workdir))
+-                else:
+-                    os.system("rm %s/plasim_restart"%self.workdir)
++                    shutil.copy2(self.restartfile, restart_target)
++                elif os.path.exists(restart_target):
++                    os.remove(restart_target)
+             if key=="gravity":
+                 self.gravity=value
+                 self._edit_namelist("planet_namelist","GA",str(self.gravity))
+--- a/exoplasim/plasim/src/pumax_stub.c
++++ b/exoplasim/plasim/src/pumax_stub.c
+@@ -1,10 +1,42 @@
++#ifdef _WIN32
++#define PSAPI_VERSION 2
++#include <windows.h>
++#include <psapi.h>
++#else
+ #include <sys/resource.h>
++#endif
+ 
+ void pumax_dummy(void) {}
+ 
+ int nresources_(double *ut, double *st, long *mem, long *par, long *paf,
+                long *swa, long *dr, long *dw)
+ {
++#ifdef _WIN32
++   /* Native Windows resource diagnostics; not a scientific state input. */
++   FILETIME creation, exit, kernel, user;
++   ULARGE_INTEGER ticks;
++   GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user);
++   ticks.u.LowPart = user.dwLowDateTime;
++   ticks.u.HighPart = user.dwHighDateTime;
++   *ut = (double)ticks.QuadPart * 1.0e-7;
++   ticks.u.LowPart = kernel.dwLowDateTime;
++   ticks.u.HighPart = kernel.dwHighDateTime;
++   *st = (double)ticks.QuadPart * 1.0e-7;
++   PROCESS_MEMORY_COUNTERS counters;
++   counters.cb = sizeof(counters);
++   if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, counters.cb)) {
++      *mem = (long)(counters.WorkingSetSize / 1024);
++      *par = (long)counters.PageFaultCount;
++   } else {
++      *mem = 0;
++      *par = 0;
++   }
++   *paf = 0;
++   *swa = 0;
++   *dr = 0;
++   *dw = 0;
++   return 1;
++#else
+    struct rusage ru;
+    getrusage(RUSAGE_SELF,&ru);
+    *ut = ru.ru_utime.tv_sec + 0.000001 * ru.ru_utime.tv_usec;
+@@ -16,6 +48,7 @@
+    *dr  = ru.ru_inblock;
+    *dw  = ru.ru_oublock;
+    return 1;
++#endif
+ }
+ 
+ /* ------------------------------------------------ */
+--- a/exoplasim/plasim/src/radmod.f90
++++ b/exoplasim/plasim/src/radmod.f90
+@@ -1,3 +1,18 @@
++      module forcingmod
++!     Step-indexed, server-generated stellar forcing for N-body worlds.
++!     The file is append-only history, not an ExoPlaSim/Kepler ephemeris.
++      use pumamod
++      integer :: forcing_nstars = 0
++      integer :: forcing_first_step = 0
++      integer :: forcing_native_start = 0
++      integer :: forcing_last_step = -1
++      integer :: forcing_unit = 87
++      real, allocatable :: forcing_mu(:,:), forcing_global_mu(:,:)
++      real, allocatable :: forcing_flux(:), forcing_sw1(:)
++      real :: forcing_time = 0.0
++      logical :: forcing_open = .false.
++      end module forcingmod
++
+       module radmod
+ !
+ !     radiation module for PUMA
+@@ -78,6 +93,8 @@
+       
+       integer :: nstartemp = 0    ! Switch for using the star's bb temp to determine sw (0/1)
+       integer :: nsimplealbedo = 1  ! Compute broadband albedo and use it for both bands
++      integer :: nforcing = 0        ! 0=internal ephemeris; 1=step forcing file
++      character(len=512) :: forcing_file = " "
+       
+       real :: rcl1(3)=(/0.15,0.30,0.60/) ! cloud albedos spectral range 1
+       real :: rcl2(3)=(/0.15,0.30,0.60/) ! cloud albedos spectral range 2
+@@ -579,6 +596,102 @@
+       end subroutine solarini
+       
+ !     =================
++!     SUBROUTINE FORCING_INIT
++!     =================
++
++      subroutine forcing_init
++      use radmod
++      use forcingmod
++      character(len=32) :: tag
++      integer :: ios,nlat_file,nlon_file,ns,start_step
++      logical :: forcing_exists
++      if (nforcing == 0) return
++      if (mypid == NROOT) then
++        inquire(file=trim(forcing_file),exist=forcing_exists)
++        write(nud,*) 'FORCING EXISTS: ',forcing_exists,trim(forcing_file)
++        open(forcing_unit,file=trim(forcing_file),status='unknown', &
++             form='formatted',access='stream',iostat=ios)
++        write(nud,*) 'FORCING OPEN: ',ios,trim(forcing_file)
++        call flush(nud)
++        if (ios == 0) then
++          read(forcing_unit,*,iostat=ios) tag,nlat_file,nlon_file,ns,start_step
++          write(nud,*) 'FORCING HEADER: ',trim(tag),nlat_file,nlon_file,ns,start_step,NUGP
++          call flush(nud)
++          if (ios /= 0 .or. trim(tag) /= '#O2XYGEN_FORCING_V1' .or. &
++              nlat_file*nlon_file /= NUGP .or. ns < 1 .or. start_step < 0) ios = 91
++        endif
++      endif
++      call mpbci(ios)
++      if (ios /= 0) then
++        if (mypid == NROOT) write(nud,*) 'Cannot read forcing file: ',trim(forcing_file)
++        call mpstop
++        stop 91
++      endif
++      if (mypid == NROOT) forcing_nstars = ns
++      call mpbci(forcing_nstars)
++      call mpbci(start_step)
++      forcing_first_step = start_step
++      forcing_native_start = nstep
++      forcing_last_step = start_step - 1
++      allocate(forcing_mu(ns,NHOR),forcing_global_mu(ns,NUGP), &
++               forcing_flux(ns),forcing_sw1(ns))
++      forcing_open = .true.
++      end subroutine forcing_init
++
++!     =================
++!     SUBROUTINE FORCING_ADVANCE
++!     =================
++
++      subroutine forcing_advance(kstep)
++      use radmod
++      use forcingmod
++      integer,intent(in) :: kstep
++      integer :: ios,i,j,target_step
++      if (nforcing == 0) return
++      if (.not. forcing_open) call forcing_init
++      target_step = forcing_first_step + kstep - forcing_native_start
++      if (target_step < forcing_last_step) then
++        if (mypid == NROOT) rewind(forcing_unit)
++        forcing_last_step = forcing_first_step - 1
++      endif
++      do while (forcing_last_step < target_step)
++        if (mypid == NROOT) then
++          read(forcing_unit,*,iostat=ios) forcing_time, &
++               ((forcing_global_mu(i,j),j=1,NUGP),forcing_flux(i),forcing_sw1(i), &
++                i=1,forcing_nstars)
++        endif
++        call mpbci(ios)
++        if (ios /= 0) then
++          if (mypid == NROOT) write(nud,*) 'Forcing exhausted/invalid at native/target step ',kstep,target_step
++          call mpstop
++          stop 92
++        endif
++        call mpbcr(forcing_time)
++        do i = 1,forcing_nstars
++          call mpscgp(forcing_global_mu(i,:),forcing_mu(i,:),1)
++          call mpbcr(forcing_flux(i))
++          call mpbcr(forcing_sw1(i))
++        enddo
++        forcing_last_step = forcing_last_step + 1
++      enddo
++      end subroutine forcing_advance
++
++!     =================
++!     SUBROUTINE FORCING_STAR
++!     =================
++
++      subroutine forcing_star(kstep,istar,mu,flux,sw1)
++      use radmod
++      use forcingmod
++      integer,intent(in) :: kstep,istar
++      real,intent(out) :: mu(NHOR),flux,sw1
++      call forcing_advance(kstep)
++      mu = forcing_mu(istar,:)
++      flux = forcing_flux(istar)
++      sw1 = forcing_sw1(istar)
++      end subroutine forcing_star
++
++!     =================
+ !     SUBROUTINE RADINI
+ !     =================
+ 
+@@ -608,7 +721,8 @@
+      &               ,a0o3,a1o3,aco3,bo3,co3,toffo3,o3scale,newrsc,necham,necham6   &
+      &               ,nsol,nclouds,nswrcl,nrscat,rcl1,rcl2,acl2,clgray,tpofmt   &
+      &               ,acllwr,tswr1,tswr2,tswr3,th2oc,dawn,starbbtemp,nstartemp  &
+-     &               ,nsimplealbedo,nstarfile,starfile,starfilehr,minwavel
++     &               ,nsimplealbedo,nstarfile,starfile,starfilehr,minwavel  &
++     &               ,nforcing,forcing_file
+      namelist/aero_nl/l_source,l_bulk,apart,rhop,fcoeff,l_aerorad,aerofile
+ !
+ !     namelist parameter:
+@@ -792,6 +906,8 @@
+       call mpbci(nsimplealbedo)
+       call mpbci(nstarfile)
+       call mpbcr(minwavel)
++      call mpbci(nforcing)
++      if (nforcing > 0) call forcing_init
+       
+       call mpbci(l_aerorad)
+ 
+@@ -1043,7 +1159,13 @@
+ !
+ 
+       if(ntime == 1) call mksecond(zsec1,0.)
+-      if(nswr==1) call swr
++      if(nswr==1) then
++       if (nforcing > 0) then
++        call swr_multi
++       else
++        call swr
++       endif
++      endif
+       if(ntime == 1) then
+        call mksecond(zsec1,zsec1)
+        time4swr=time4swr+zsec1
+@@ -1359,6 +1481,16 @@
+          end function ndayofyear
+       end interface
+ 
++      if (nforcing > 0) then
++         call forcing_advance(nstep)
++         ! External forcing already contains L/(4*pi*d^2) for every star.
++         ! Neutralize only the legacy single-orbit diagnostic denominator;
++         ! this is not an astronomical year or an additional flux attenuation.
++         eccf = 1.0
++         gdist2 = 1.0
++         return
++      endif
++
+       if (nperpetual > 0) then
+          zcday = nperpetual / real(m_days_per_year)
+       else
+@@ -1522,6 +1654,56 @@
+ 
+       return
+       end subroutine mko3
++
++!     ==============
++!     SUBROUTINE SWR_MULTI
++!     ==============
++
++      subroutine swr_multi
++!     Sum physically separate stellar shortwave source terms. Each source has
++!     its own incident angle, flux and <0.75um spectral fraction. Longwave and
++!     temperature tendency calculations remain in the caller (radstep).
++      use radmod
++      use forcingmod
++      real :: zfu(NHOR,NLEP),zfd(NHOR,NLEP),zsw(NHOR,NLEP)
++      real :: zgmu(NHOR),zgsol,zgd2,zs1,zs2
++      real :: zdalb(NHOR),zdsalb(2,NHOR)
++      integer :: i
++      zfu(:,:) = 0.0
++      zfd(:,:) = 0.0
++      zsw(:,:) = 0.0
++      zgmu(:) = gmu0(:)
++      zgsol = gsol0
++      zgd2 = gdist2
++      zs1 = zsolar1
++      zs2 = zsolar2
++      zdalb(:) = dalb(:)
++      zdsalb(:,:) = dsalb(:,:)
++      do i = 1,forcing_nstars
++         call forcing_star(nstep,i,gmu0,gsol0,zsolar1)
++         zsolar2 = 1.0 - zsolar1
++         gdist2 = 1.0
++         dalb(:) = zdalb(:)
++         dsalb(:,:) = zdsalb(:,:)
++         dfu(:,:) = 0.0
++         dfd(:,:) = 0.0
++         dswfl(:,:) = 0.0
++         call swr
++         zfu = zfu + dfu
++         zfd = zfd + dfd
++         zsw = zsw + dswfl
++      enddo
++      dfu = zfu
++      dfd = zfd
++      dswfl = zsw
++      dalb(:) = zdalb(:)
++      dsalb(:,:) = zdsalb(:,:)
++      gmu0(:) = zgmu(:)
++      gsol0 = zgsol
++      gdist2 = zgd2
++      zsolar1 = zs1
++      zsolar2 = zs2
++      end subroutine swr_multi
+ 
+ !     ==============
+ !     SUBROUTINE SWR

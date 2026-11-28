@@ -8,6 +8,7 @@ import { initBodyBuilder } from "./add_body.js";
 import { initLiveMode } from "./live.js";
 import { SurfaceSky } from "./surface_sky.js";
 import { initBodyEditor } from "./body_editor.js";
+import { initClimate } from "./climate.js";
 
 const $ = (s) => document.querySelector(s);
 
@@ -144,6 +145,13 @@ async function boot() {
     getSpanDays: () => timeline.spanDays,
   };
   initPanels(panelCtx);
+  const climateView = document.createElement("section");
+  climateView.id = "climate-view";
+  $("#viewport-wrap").appendChild(climateView);
+  const climate = initClimate({ system, container: climateView });
+  climate.setVisible(false);
+  window.__climate = climate;
+  let climateVisible = false;
 
   const catalog = buildCatalog(system, (name) => select(name, true));
   scene.cb.onStarProps = () => catalog.render();
@@ -153,6 +161,15 @@ async function boot() {
     selected = name;
     catalog.select(name);
     scene.select(name);
+    climate.setBody(name);
+    const climateEnabled = system.bodies.find((b) => b.name === name)
+      ?.extra?.climate?.enabled === true;
+    $("#btn-climate").disabled = appMode !== "view" || !climateEnabled;
+    if (!climateEnabled && climateVisible) {
+      climateVisible = false;
+      climate.setVisible(false);
+    }
+    if (climateVisible) void climate.refresh();
     refreshSky();
     if (appMode === "edit" &&
         system.bodies.find((b) => b.name === name)?.kind === "star") {
@@ -194,6 +211,12 @@ async function boot() {
     if (appMode === "live") surface.home(); else scene.focusSelected();
   });
   $("#btn-grid").addEventListener("click", () => scene.toggleGrid());
+  $("#btn-climate").addEventListener("click", () => {
+    climateVisible = !climateVisible;
+    climate.setVisible(climateVisible);
+    if (climateVisible) void climate.refresh();
+  });
+  setInterval(() => { if (climateVisible) void climate.refresh(); }, 2000);
   $("#btn-stars").addEventListener("click", () => {
     if (appMode === "live") surface.toggleStars(); else scene.toggleStars();
   });
@@ -272,7 +295,9 @@ async function boot() {
     if (!(years > 0) || !(dps > 0)) { evErr.textContent = "时长与速度必须为正"; return; }
     evErr.textContent = "";
     try {
-      const st = await api.evolveStart(years * 365.25, dps);
+      const st = await api.evolveStart(years * 365.25, dps,
+        system.bodies.find((b) => b.name === selected)?.extra?.climate?.enabled === true
+          ? selected : null);
       evModal.hidden = true;                      // 开始推演即退出弹窗
       beginEvolutionUI(st);
     } catch (e) { evErr.textContent = e.message; }
@@ -400,6 +425,8 @@ async function boot() {
     try {
       // A mode switch ALWAYS cancels an active job, even if it was started
       // in another tab. Server rule: pause first, then cancel + rollback.
+      climateVisible = false;
+      climate.setVisible(false);
       const st = await api.evolveStatus();
       if (st.state === "running") await api.evolvePause();
       if (st.state === "running" || st.state === "paused") {

@@ -10,6 +10,8 @@ __pycache__/
 # ---- virtualenv ----
 .venv/
 venv/
+.climate-venv/
+.climate-venv-win/
 
 # ---- MIST 数据:分卷压缩包进 git,解压产物与解析缓存不进 ----
 .data/MIST/

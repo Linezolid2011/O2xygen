@@ -1,0 +1,2 @@
+# Upstream source patches must preserve the original line bytes exactly.
+patches/*.patch whitespace=-blank-at-eol

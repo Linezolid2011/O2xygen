@@ -56,6 +56,9 @@ from o2xygen.astroframe import (normalize_astro_frame, position_radec,
 from o2xygen.atmosphere import normalize_atmosphere, default_atmosphere, SphericalAtmosphere
 from o2xygen.observation import normalize_point, validate_points, local_frame, enu_angles
 from o2xygen.atmosphere_cache import optics_key, load_or_build_atmosphere, spectrum_rgb
+from o2xygen.climate import default_climate, climate_fingerprint, climate_grid
+from o2xygen.climate_io import read_climate_npz, snapshot_summary
+from o2xygen.climate_stats import diagnose_segments
 from o2xygen.appearance import normalize_color_rgb
 
 WEB_DIR = ROOT / "web"
@@ -217,8 +220,8 @@ def _rebuild(system: System, name: str) -> None:
     CURRENT_WORLD = name
 
 
-def body_json(b: Body) -> dict:
-    return {
+def body_json(b: Body, properties_ready: bool = True) -> dict:
+    d = {
         "name": b.name, "kind": b.kind,
         "kind_label": "恒星" if b.kind == STAR else "天体",
         "mass_kg": b.mass_kg, "radius_m": b.radius_m,
@@ -229,13 +232,23 @@ def body_json(b: Body) -> dict:
         "spin_phase_rad": float(b.spin_phase_rad),
         "luminosity_w": b.luminosity_w,
         "extra": b.extra,
+        "properties_ready": bool(properties_ready),
     }
+    if b.kind == STAR and not properties_ready:
+        # Seed mass is a MIST input, not the current stellar mass. Do not
+        # expose it as a giant progenitor while cooling data are loading.
+        d["mass_kg"] = None
+        d["radius_m"] = None
+        d["luminosity_w"] = None
+        d["extra"] = {k: v for k, v in b.extra.items() if k != "teff_k"}
+    return d
 
 
 # ------------------------------------------------------------- evolution ----
 from evolution import EvolutionJob          # noqa: E402
 
 _EVOLUTION: dict = {"job": None}
+_CLIMATE_JOB = None
 
 
 def _evolution_active() -> bool:
@@ -287,11 +300,13 @@ def _query_float(query: dict, key: str) -> float | None:
 
 # ------------------------------------------------------------------ API ------
 def api_get_system():
+    props = WS._star_props_at(WS.sim.t_s)
     return {"name": SYSTEM.name, "world": CURRENT_WORLD,
             "origin": SYSTEM.origin,
             "version": VERSION,
             "engine": {"integrator": WS.sim.integrator, "dt_s": WS.sim.dt_s},
-            "bodies": [body_json(b) for b in SYSTEM.bodies.values()],
+            "bodies": [body_json(b, properties_ready=b.kind != STAR or b.name in props)
+                       for b in SYSTEM.bodies.values()],
             "observations": [dict(p) for p in SYSTEM.observation_points]}
 
 
@@ -331,8 +346,9 @@ def api_get_body(name, query):
                       "active": age_yr >= formation and not covered}
     except Exception:
         cool_input = None
+    props = WS._star_props_at(WS.sim.t_s)
     return {
-        "body": body_json(b),
+        "body": body_json(b, properties_ready=b.kind != STAR or b.name in props),
         "illumination": ill,
         "flux_wm2": flux,
         "t_eq_k": T_eq,
@@ -340,6 +356,126 @@ def api_get_body(name, query):
         "osculating": osc,
         "wdcool_input": cool_input,
     }
+
+
+def _climate_stellar_ready() -> bool:
+    props = WS._star_props_at(WS.sim.t_s)
+    return all(s.name in props for s in SYSTEM.stars())
+
+
+def _latest_climate_manifest(name, config):
+    from climate_worker import _path_component
+    root = (_world_path(CURRENT_WORLD).parent / "climate" /
+            _path_component(name) / climate_fingerprint(SYSTEM.bodies[name], config))
+    candidates = list(root.glob("*/manifest.json"))
+    if (root / "manifest.json").exists():
+        candidates.append(root / "manifest.json")  # legacy pre-epoch layout
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+def api_climate(name):
+    """Read-only published climate data; never advances the climate or N-body."""
+    if name not in SYSTEM.bodies:
+        raise HttpError(404, f"no body '{name}'")
+    body = SYSTEM.bodies[name]
+    config = default_climate(body)
+    if config is None:
+        raise HttpError(404, f"climate is not enabled for '{name}'")
+    manifest = None
+    if _CLIMATE_JOB is not None and _CLIMATE_JOB.body == name:
+        manifest = _CLIMATE_JOB.status()
+    else:
+        path = _latest_climate_manifest(name, config)
+        if path is not None:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest is None:
+        return {"body": name,
+                "status": {"state": "not_started", "world_time_days": WS.sim.t_s/DAY,
+                           "climate_time_days": None, "error": None},
+                "fields": {}, "diagnostics": None}
+    if "run_dir" not in manifest:
+        manifest["run_dir"] = (str(_CLIMATE_JOB.run_dir)
+                               if _CLIMATE_JOB is not None and _CLIMATE_JOB.body == name
+                               else str(path.parent))
+    latest = None
+    if _CLIMATE_JOB is not None and _CLIMATE_JOB.body == name:
+        candidate = _CLIMATE_JOB.latest_npz_path
+        latest = candidate if candidate.exists() else None
+    elif manifest.get("latest_npz"):
+        from climate_worker import _resolve_artifact
+        latest = _resolve_artifact(Path(manifest["run_dir"]), manifest["latest_npz"])
+    fields = {}
+    grid = None
+    if latest is not None and latest.exists():
+        data = read_climate_npz(latest)
+        ua, va = np.asarray(data["ua"]), np.asarray(data["va"])
+        grid = {"lat": data["lat"].tolist(), "lon": data["lon"].tolist(),
+                "resolution": config.resolution}
+        fields = {
+            "ts": np.asarray(data["ts"])[-1].ravel().tolist(),
+            "ua": ua[-1, -1].ravel().tolist(),
+            "va": va[-1, -1].ravel().tolist(),
+            "ntr": np.asarray(data["ntr"])[-1].ravel().tolist(),
+            "pr": np.asarray(data["pr"])[-1].ravel().tolist(),
+            "shear": np.hypot(ua[-1, 0]-ua[-1, -1],
+                              va[-1, 0]-va[-1, -1]).ravel().tolist(),
+        }
+    anchor = float(manifest.get("anchor_s", 0.0))
+    dt = float(manifest.get("dt_s", config.timestep_s))
+    committed_t = float(manifest.get("committed_t_s", anchor))
+    native_step = int(manifest.get("native_step", 0))
+    published = (anchor + native_step * dt if native_step > 0 else None)
+    backlog = None if published is None else max(0.0, committed_t - float(published)) / dt
+    world_jd_tt = float(SYSTEM.astro_frame.get("epoch_jd_tt", 2451545.0)) + WS.sim.t_s / DAY
+    world_time_days = anchor / DAY + world_jd_tt - float(manifest["epoch_jd_tt"])
+    status = {"state": manifest.get("status", "waiting"),
+              "world_time_days": world_time_days,
+              "world_jd_tt": world_jd_tt,
+              "climate_time_days": None if published is None else float(published) / DAY,
+              "published_jd_tt": None if published is None else
+                  float(manifest.get("epoch_jd_tt", 2451545.0)) + float(published) / DAY,
+              "committed_seq": manifest.get("committed_seq", 0),
+              "consumed_seq": manifest.get("consumed_seq", -1),
+              "backlog_steps": backlog, "error": manifest.get("error"),
+              "config_hash": manifest.get("config_hash"),
+              "run_dir": manifest.get("run_dir")}
+    analysis_segments = []
+    for entry in manifest.get("segments", []):
+        item = dict(entry)
+        if item.get("stats", {}).get("evaporation_mm_day") is None:
+            from climate_worker import _resolve_artifact
+            segment_npz = _resolve_artifact(Path(manifest["run_dir"]),
+                                            item.get("latest_npz"))
+            if segment_npz is not None and segment_npz.exists():
+                item["stats"] = snapshot_summary(
+                    read_climate_npz(segment_npz), climate_grid(config.resolution))
+        analysis_segments.append(item)
+    analysis = diagnose_segments(
+        analysis_segments, bin_s=config.statistics_bin_s,
+        window_bins=config.statistics_bins, resolution=config.resolution)
+    return {"body": name, "status": status, "grid": grid, "fields": fields,
+            "diagnostics": {"last_segment": manifest.get("stats", {}),
+                            "analysis": analysis}}
+
+
+def api_climate_retry(body):
+    """Retry a failed native segment without advancing its cursor."""
+    global _CLIMATE_JOB
+    if _CLIMATE_JOB is None:
+        from climate_worker import ClimateJob, _path_component
+        name = _body_str(body, "body", required=True)
+        cfg = default_climate(SYSTEM.bodies[name])
+        if cfg is None:
+            raise HttpError(404, "no climate job to retry")
+        path = _latest_climate_manifest(name, cfg)
+        if path is None:
+            raise HttpError(404, "no climate job to retry")
+        _CLIMATE_JOB = ClimateJob(WS, _world_path(CURRENT_WORLD), name, cfg)
+    if _CLIMATE_JOB.state != "error":
+        raise HttpError(409, "only a failed native climate segment can be retried")
+    _CLIMATE_JOB.retry()
+    _CLIMATE_JOB.start()
+    return _CLIMATE_JOB.status()
 
 
 def api_structure(name, body):
@@ -971,10 +1107,35 @@ def api_evolve_start(body):
     speed_days_per_s = _body_float(body, "speed_days_per_s", required=True)
     if duration_days <= 0 or speed_days_per_s <= 0:
         raise HttpError(400, "推演时长与速度必须为正")
+    climate_job = None
+    if "climate" in body:
+        global _CLIMATE_JOB
+        if _CLIMATE_JOB is not None and not _CLIMATE_JOB.wait(0):
+            raise HttpError(409, "上一次气候任务仍在消化已提交历史")
+        spec = body["climate"]
+        if not isinstance(spec, dict):
+            raise HttpError(400, "climate 必须是含 body 的对象")
+        name = _body_str(spec, "body", required=True)
+        if name not in SYSTEM.bodies:
+            raise HttpError(404, f"no body '{name}'")
+        cfg = default_climate(SYSTEM.bodies[name])
+        if cfg is None:
+            raise HttpError(400, f"未为 {name} 配置全海洋气候")
+        if not _climate_stellar_ready():
+            raise HttpError(503, "恒星演化/冷却数据尚未就绪，不能启动气候任务")
+        from climate_worker import ClimateJob
+        climate_job = ClimateJob(WS, _world_path(CURRENT_WORLD), name, cfg)
     job = EvolutionJob(WS, _world_path(CURRENT_WORLD),
-                       duration_days, speed_days_per_s)
+                       duration_days, speed_days_per_s, climate=climate_job)
     _EVOLUTION["job"] = job
-    job.start()
+    try:
+        job.start()
+    except Exception:
+        if climate_job is not None:
+            climate_job.stop()
+        raise
+    if climate_job is not None:
+        _CLIMATE_JOB = climate_job
     return job.status()
 
 
@@ -996,7 +1157,13 @@ def api_evolve_cancel():
     if j.state != "paused":
         raise HttpError(409, "必须先暂停才能取消推演")
     j.cancel()
-    j.wait(timeout=30)
+    if not j.wait(timeout=30):
+        raise HttpError(409, "取消等待超时；未宣称回滚完成，请稍后重试")
+    if j.climate is not None:
+        # Uncommitted snapshots are the only future the climate could have
+        # seen.  Discard them before allowing any drain or world reload.
+        j.climate.rollback()
+        j.climate.finish()
     status = j.status()
     _rebuild(_load_system(CURRENT_WORLD), CURRENT_WORLD)
     return status
@@ -1475,6 +1642,8 @@ def route_api(method: str, segs: list[str], query: dict, body: dict):
         name = tail[1]
         if method == "GET" and len(tail) == 2:
             return api_get_body(name, query), 200
+        if method == "GET" and len(tail) == 3 and tail[2] == "climate":
+            return api_climate(name), 200
         if method == "POST" and len(tail) == 3 and tail[2] == "structure":
             return api_structure(name, body), 200
         if method == "POST" and len(tail) == 3 and tail[2] == "temperature":
@@ -1538,6 +1707,8 @@ def route_api(method: str, segs: list[str], query: dict, body: dict):
         return api_delete_observation(body), 200
     if method == "GET" and tail == ["observation"]:
         return api_get_observation(query), 200
+    if method == "POST" and tail == ["climate", "retry"]:
+        return api_climate_retry(body), 200
     if method == "POST" and tail == ["atmosphere"]:
         return api_atmosphere_start(body), 200
     if method == "GET" and tail == ["atmosphere", "defaults"]:

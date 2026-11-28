@@ -7,6 +7,47 @@ O₂xygen 作为独立产品演进。
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-11-28
+
+### 实时 N 体驱动的原生气候工作流
+
+- 为显式启用的地球型固态/海洋天体接入真正的 ExoPlaSim/PlaSim，首个
+  实验对象为 Αύρα 全海洋配置；不使用程序噪声、预制贴图或独立未来模拟。
+- 每颗恒星分别以实时 N 体距离、方向、光度和光谱分带驱动原生短波，
+  长波仅计算一次。forcing 使用绝对秒和相对原生步，不把内部历法当作物理年。
+- 新增不可变 forcing 分段、committed-prefix journal、autosave 后发布、
+  原生 restart、绝对 epoch/config/artifact 校验与 `recovery_required`。
+  暂停/取消只丢弃未提交尾部；完成后可运行不足标准段长的真实短尾段。
+- 修复多星夜半球通量和反照率串扰、旧轨道诊断除零、原生起始步错位，
+  以及短尾 drain、exclusive climate time 和风切变维度问题。
+
+### 原生 Windows 引擎与可复现环境
+
+- 新增原生 Windows/UCRT64 单进程后端，不再要求 Python 调用 WSL；WSL2
+  Ubuntu/OpenMPI 构建仍保留为参考环境。新增隔离 `.climate-venv-win`，
+  主程序运行时依赖保持不变。
+- `patches/exoplasim-o2xygen.patch` 收录全部外部源码修改；worker 对未打
+  补丁的 ExoPlaSim 明确报错，避免静默退回普通 Kepler 强迫。
+- 完成 Windows pyfft 后处理、DLL 搜索、长路径、restart 文件操作与 Fortran
+  错误日志兼容。`docs/env.md` 记录全部新旧依赖、构建及临时目录要求。
+
+### 地图、诊断与恒星生命周期
+
+- 新增原生 32×64 气候地图、近地面风、顶层减近地层风切变、温度、TOA
+  净辐射和降水显示；所有 2048 格点来自服务器已发布 NPZ。
+- 新增滚动统计窗口、TOA 能量漂移、`pr-evap` 水收支、分类 readiness
+  和独立 equilibrium 状态。统计 bin 不是物理月/年；数据不足时明确显示
+  分类不可用，不把冷启动结果包装成平衡气候。
+- 修复超出 MIST III 白矮星质量覆盖时回退到原巨星的问题；此类白矮星
+  正确使用 WDCool，并保留无数据时的显式 unavailable。
+
+### 验证
+
+- 单星/多星 48 步段、restart 连续第二段至 `native_step=96`、实时 2 天
+  两段任务、暂停/取消后的真实短尾 drain 均通过。
+- 完整 Python 回归 `190 passed`；真实 Edge/Playwright 验证五类变量、
+  2048 格点、双时钟、诊断与模式切换，控制台无错误。
+
 ## [0.1.1] - 2026-11-15
 
 ### 数据分发(用户裁定)
