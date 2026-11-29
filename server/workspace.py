@@ -40,7 +40,9 @@ class Workspace:
         self._grid_getter = grid_getter
         self._wd_grid_getter = wd_grid_getter
         self._cool_grid_getter = cool_grid_getter
-        self.lock = threading.Lock()
+        # Reentrant: structural membership edits hold the workspace lock while
+        # snapshot_for_save takes it again to obtain one atomic current epoch.
+        self.lock = threading.RLock()
         self.sim = NBodySimulation(system, integrator=integrator)
         # epoch consistency: catalog star masses are INITIAL masses; the
         # displayed system lives at age0, so stars must sit on their MIST

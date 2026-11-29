@@ -712,6 +712,38 @@ def api_body_preview(body):
         raise HttpError(400, str(e))
 
 
+# ------------------------------------------------------------ delete body ---
+def api_body_delete(body):
+    """Delete one body and its observation points at the current live epoch.
+
+    Membership edits preserve every remaining body's absolute p/v: no
+    alignment and no Galilean boost. Like body creation, deletion starts a
+    fresh wind ledger and checkpoint history rather than inventing wind.
+    """
+    if _evolution_active():
+        raise HttpError(409, "推演进行中,不能删除天体")
+    name = _body_str(body, "name", required=True)
+    if body.get("confirm") is not True:
+        raise HttpError(400, "删除天体需要明确确认")
+    with WS.lock:
+        if name not in SYSTEM.bodies:
+            raise HttpError(404, f"no body '{name}'")
+        current = WS.snapshot_for_save()     # RLock: one atomic current epoch
+        current.bodies.pop(name)
+        removed = [p["name"] for p in current.observation_points
+                   if p["body"] == name]
+        current.observation_points = [p for p in current.observation_points
+                                      if p["body"] != name]
+        if current.origin == name:
+            current.origin = None
+        current.wind.clear(0.0)              # snapshot_for_save rebased to t=0
+        world_mod.save_world(current, _world_path(CURRENT_WORLD))
+        remaining = len(current.bodies)
+    _rebuild(_load_system(CURRENT_WORLD), CURRENT_WORLD)
+    return {"ok": True, "name": name, "remaining_bodies": remaining,
+            "removed_observations": removed}
+
+
 # ------------------------------------------------------------- pipeline -----
 def api_pipeline(body):
     """One-click solve: 结构 -> 大气/光学厚度 -> 温度表 (synchronous v1)."""
@@ -1506,6 +1538,8 @@ def route_api(method: str, segs: list[str], query: dict, body: dict):
             return api_temperature(name, body), 200
         if method == "POST" and len(tail) == 3 and tail[2] == "edit":
             return api_body_edit(body), 200
+        if method == "POST" and len(tail) == 3 and tail[2] == "delete":
+            return api_body_delete(body), 200
         if method == "POST" and len(tail) == 3 and tail[2] == "preview":
             return api_body_preview(body), 200
     if tail[:1] == ["star"]:

@@ -13,8 +13,8 @@ const $ = (s) => document.querySelector(s);
 
 async function boot() {
   const system = await api.system();
-  $("#ws-name").textContent = system.name;
-  document.title = `O₂xygen · ${system.name}`;
+  $("#ws-name").textContent = system.world ?? system.name;
+  document.title = `O₂xygen · ${system.world ?? system.name}`;
   $("#app-version").textContent = system.version ?? "dev";   // docs/version.txt
   if (system.engine) {
     const dtD = system.engine.dt_s / 86400;
@@ -134,6 +134,7 @@ async function boot() {
   let atmosphereSerial = 0;
   const bodyEditor = initBodyEditor({
     system,
+    onDelete: requestBodyDelete,
     onCommitted: (body) => {
       scene.refreshBodyAppearance(body.name);
       catalog.render();
@@ -221,6 +222,19 @@ async function boot() {
     catalog.clear();
     scene.clearSelection();       // also flies the view to the archive origin
     clearBody();
+  }
+
+  /** Shared edit-mode deletion flow for stellar and non-stellar editors. */
+  async function requestBodyDelete(name) {
+    const points = (system.observations ?? []).filter((p) => p.body === name);
+    const cascade = points.length
+      ? `\n将一并删除该天体的 ${points.length} 个命名观察点。` : "";
+    if (!confirm(`确定永久删除天体“${name}”？${cascade}\n\n此操作会立即改写当前世界存档，其余天体的位置与速度保持不变。`)) {
+      return false;
+    }
+    await api.bodyDelete(name);
+    location.reload();            // re-read membership, points and empty state
+    return true;
   }
 
   // Real starfield: server computes observer-centric Hipparcos directions.
@@ -528,6 +542,7 @@ async function boot() {
   const starEditStatus = $("#star-edit-status");
   const starSaveBtn = $("#star-edit-save");
   const starPreviewBtn = $("#star-edit-preview");
+  const starDeleteBtn = $("#star-edit-delete");
   let starDraftName = null;
   let previewSerial = 0, previewTimer = null;
 
@@ -596,6 +611,7 @@ async function boot() {
     starEditor.hidden = false;
     starEditStatus.textContent = "正在读取恒星数据…";
     starSaveBtn.disabled = true;
+    starDeleteBtn.disabled = true;
     try {
       const d = await api.body(name);
       if (appMode !== "edit" || starDraftName !== name) return;
@@ -628,11 +644,28 @@ async function boot() {
       $("#sx-axis-z").value = axis[2];
       starEditStatus.textContent = "";
       starSaveBtn.disabled = false;
+      starDeleteBtn.disabled = false;
       await previewStar();
     } catch (e) {
       starEditStatus.textContent = e.message;
     }
   }
+
+  starDeleteBtn.addEventListener("click", async () => {
+    const name = starDraftName;
+    if (!name) return;
+    starDeleteBtn.disabled = true;
+    starSaveBtn.disabled = true;
+    starEditStatus.textContent = "";
+    try {
+      await requestBodyDelete(name);
+    } catch (e) {
+      starEditStatus.textContent = e.message;
+    } finally {
+      starDeleteBtn.disabled = false;
+      starSaveBtn.disabled = false;
+    }
+  });
 
   function draftPayload() {
     const num = (id) => parseFloat(document.getElementById(id).value);

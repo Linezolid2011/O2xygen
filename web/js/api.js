@@ -43,6 +43,7 @@ export const api = {
   starPreview: (req) => jpost("/api/star/preview", req),
   bodyEdit: (req) => jpost(`/api/body/${encodeURIComponent(req.name)}/edit`, req),
   bodyPreview: (req) => jpost(`/api/body/${encodeURIComponent(req.name)}/preview`, req),
+  bodyDelete: (name) => jpost(`/api/body/${encodeURIComponent(name)}/delete`, { name, confirm: true }),
   observations: () => jget("/api/observations"),
   observation: (name) => jget(`/api/observation?name=${encodeURIComponent(name)}`),
   observationSave: (req) => jpost("/api/observations", { ...req, confirm: true }),

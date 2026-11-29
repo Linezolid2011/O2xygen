@@ -16,7 +16,7 @@ const SPECTRA = [
   ["ground_albedo","参考表面 Lambertian 反照率",1],
 ];
 
-export function initBodyEditor({system,onCommitted}) {
+export function initBodyEditor({system,onCommitted,onDelete}) {
   const root=document.createElement("section");
   root.id="nonstar-editor";root.className="editor-overlay";root.hidden=true;
   root.innerHTML=`
@@ -59,7 +59,8 @@ export function initBodyEditor({system,onCommitted}) {
       <p class="note">预计算缓存按大气输入摘要生成。高阶散射采用 Monte Carlo 路径积分并对相对方位平均；非光谱级气候求解器。</p>
       <button class="btn ghost" id="ns-preview">验证并预览</button>
     </section></aside></div>
-    <div class="modal-foot editor-foot"><span id="ns-status" class="err"></span>
+    <div class="modal-foot editor-foot"><button class="btn danger" id="ns-delete">删除天体</button>
+      <span id="ns-status" class="err"></span>
       <button class="btn accent" id="ns-save">保存并退出</button></div>`;
   document.getElementById("viewport-wrap").append(root);
   const $=id=>root.querySelector(`#${id}`);
@@ -124,7 +125,7 @@ export function initBodyEditor({system,onCommitted}) {
     catch(e){$("ns-status").textContent=e.message;}finally{$("ns-preview").disabled=false;}
   }
   async function open(bodyName) {
-    name=bodyName;busy=false;root.hidden=false;$("ns-status").textContent="";
+    name=bodyName;busy=false;root.hidden=false;$("ns-status").textContent="";$("ns-delete").disabled=false;
     try {
       const d=await api.body(name),b=d.body;
       if(name!==bodyName)return;
@@ -151,12 +152,19 @@ export function initBodyEditor({system,onCommitted}) {
   $("ns-preview").addEventListener("click",async()=>{
     try{await preview();}catch(e){$("ns-status").textContent=e.message;}
   });
+  $("ns-delete").addEventListener("click",async()=>{
+    if(busy||!name)return;
+    busy=true;$("ns-delete").disabled=true;$("ns-save").disabled=true;$("ns-status").textContent="";
+    try{await onDelete?.(name);}
+    catch(e){$("ns-status").textContent=e.message;}
+    finally{busy=false;$("ns-delete").disabled=false;$("ns-save").disabled=false;}
+  });
   $("ns-save").addEventListener("click",async()=>{
     if(busy)return;
     let p;try{p=payload();}catch(e){$("ns-status").textContent=e.message;return;}
-    busy=true;$("ns-save").disabled=true;$("ns-status").textContent="正在保存…";
+    busy=true;$("ns-save").disabled=true;$("ns-delete").disabled=true;$("ns-status").textContent="正在保存…";
     try{const r=await api.bodyEdit(p);const local=system.bodies.find(b=>b.name===name);if(local)Object.assign(local,r.body);root.hidden=true;name=null;onCommitted?.(r.body);}
-    catch(e){$("ns-status").textContent=e.message;}finally{busy=false;$("ns-save").disabled=false;}
+    catch(e){$("ns-status").textContent=e.message;}finally{busy=false;$("ns-save").disabled=false;$("ns-delete").disabled=false;}
   });
   return {open,close,get isOpen(){return !root.hidden;}};
 }
