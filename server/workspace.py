@@ -20,13 +20,13 @@ from o2xygen.constants import DAY, G, M_SUN
 from o2xygen.nbody import (NBodySimulation, IntegrateBudgetExceeded,
                            MAX_INTEGRATE_STEPS, rv_to_elements,
                            update_sim_masses)
-from o2xygen.system import System, Body, STAR
+from o2xygen.system import System, Body, STAR, COMET
 
 EVOLVE_CADENCE_S = 1.0 * 365.25 * DAY   # stellar evolution update cadence
 SECONDS_PER_YEAR = 365.25 * DAY
 # Constant-time-lag tide defaults (ADR-0023). Per-body extra overrides:
 # love_k2, tidal_dt_s, inertia_factor (I = inertia_factor * M * R^2).
-DEFAULT_LOVE_K2 = {STAR: 0.02, "body": 0.30}
+DEFAULT_LOVE_K2 = {STAR: 0.02, "body": 0.30, COMET: 0.30}
 DEFAULT_TIDAL_LAG_S = 100.0
 # n=1 polytrope: I/(MR^2) = 2/3 - 4/pi^2 ~= 0.261
 DEFAULT_INERTIA_FACTOR = 2.0 / 3.0 - 4.0 / np.pi**2
@@ -242,6 +242,148 @@ class Workspace:
         if is_live:
             self._write_live_spins(spins, t_to)
 
+    # ------------------------------------------------------ comet activity
+    def _comet_names(self) -> list[str]:
+        return [n for n, b in self.system.bodies.items() if b.kind == COMET]
+
+    def _comet_luminosities(self, t_s: float) -> dict[str, float]:
+        props = self._star_props_at(t_s)
+        return {s.name: (float(props[s.name]["luminosity_w"])
+                         if s.name in props else float(s.luminosity_w))
+                for s in self.system.stars()}
+
+    def _comet_activity_set(self, sim, t_s: float) -> dict[str, dict]:
+        """Water-ice production from the authoritative Cartesian state.
+
+        ``sim`` may be the live NBodySimulation or a private raw REBOUND copy;
+        neither the catalog mass nor a client-side orbital extrapolation is a
+        second source of truth.  Only explicit COMET particles enter here.
+        """
+        from o2xygen.comet import water_ice_activity
+        names = self._comet_names()
+        if not names:
+            return {}
+        is_live = sim is self.sim
+        reb = sim.sim if is_live else sim
+        ps, idx = reb.particles, self.sim._index
+        lum = self._comet_luminosities(t_s)
+        out = {}
+        for name in names:
+            b = self.system.bodies[name]
+            p = np.asarray(ps[idx[name]].xyz, dtype=float)
+            irradiance = 0.0
+            for star in self.system.stars():
+                delta = p - np.asarray(ps[idx[star.name]].xyz, dtype=float)
+                d2 = float(np.dot(delta, delta))
+                if d2 <= 0.0:
+                    raise ValueError(
+                        f"irradiance of comet {name!r} undefined at coincident star")
+                irradiance += lum[star.name] / (4.0 * np.pi * d2)
+            out[name] = water_ice_activity(
+                irradiance, b.radius_m, b.albedo, b.extra.get("comet"),
+                float(ps[idx[name]].m))
+        return out
+
+    def _evolve_comets_between(self, sim, t_from: float, t_to: float,
+                               record: bool, wind) -> None:
+        """Operator-split comet mass loss with activity-aware substeps.
+
+        Stellar evolution may use year-scale cadence stops, but a comet can
+        cross its active region in days.  Limit each stop by the local orbital
+        timescale, approaching-flux timescale and 0.5% of the REMAINING
+        volatile inventory.  Trapezoidal production rates avoid systematically
+        overestimating loss throughout an approaching perihelion passage.
+        Before the world epoch there is no earlier volatile history: mass
+        stays at its epoch input while gravity alone rewinds/propagates p/v.
+        """
+        names = self._comet_names()
+        if not names or t_to <= t_from:
+            self._integrate(sim, t_to, record)
+            return
+        if t_from < 0.0:
+            cut = min(0.0, t_to)
+            self._integrate(sim, cut, record)
+            t_from = cut
+            if t_to <= t_from:
+                return
+        is_live = sim is self.sim
+        reb = sim.sim if is_live else sim
+        idx = self.sim._index
+        prev = t_from
+        while prev < t_to:
+            activity = self._comet_activity_set(sim, prev)
+            step = t_to - prev
+            for name in names:
+                i = idx[name]
+                p = np.asarray(reb.particles[i].xyz, dtype=float)
+                v = np.asarray(reb.particles[i].vxyz, dtype=float)
+                # Even a dormant comet needs bounded angular motion per stop;
+                # otherwise a year-scale stop can jump across perihelion.
+                nearest = None
+                for star in self.system.stars():
+                    j = idx[star.name]
+                    delta = p - np.asarray(reb.particles[j].xyz, dtype=float)
+                    d = float(np.linalg.norm(delta))
+                    if d <= 0.0:
+                        continue
+                    if nearest is None or d < nearest[0]:
+                        vr = float(np.dot(v - np.asarray(
+                            reb.particles[j].vxyz, dtype=float), delta / d))
+                        nearest = (d, vr, float(reb.particles[j].m))
+                if nearest is not None:
+                    d, vr, star_mass = nearest
+                    if star_mass > 0.0:
+                        orbit = 2.0 * np.pi * np.sqrt(d**3 / (G * star_mass))
+                        divisor = 128.0 if activity[name]["active"] else 64.0
+                        step = min(step, orbit / divisor)
+                    if vr < 0.0:
+                        # <= roughly 10% irradiance change while approaching.
+                        step = min(step, 0.05 * d / (-vr))
+                b = self.system.bodies[name]
+                cfg = b.extra["comet"]
+                available = max(0.0, float(reb.particles[i].m) - cfg["dry_mass_kg"])
+                rate = activity[name]["mass_loss_kg_s"]
+                if rate > 0.0 and available > 0.0:
+                    step = min(step, 0.005 * available / rate)
+            checkpoint = None
+            if is_live and record:
+                # A REBOUND checkpoint inside [prev,nxt] would lack this whole
+                # interval's mass/wind event. Align activity stops to cadence
+                # and archive only AFTER the event at that same epoch.
+                cadence = sim.checkpoint_every_s
+                checkpoint = np.floor(prev / cadence) * cadence + cadence
+                if checkpoint <= prev:
+                    checkpoint += cadence
+                step = min(step, checkpoint - prev)
+            # Never demand sub-integration-step Python events for an extreme
+            # draft. apply_mass_loss still enforces the dry inventory floor.
+            step = min(t_to - prev, max(step, min(self.sim.dt_s, t_to - prev)))
+            nxt = prev + step
+            # Comet-bearing live paths archive explicitly below and after the
+            # outer stellar/tidal operators; raw copies never own an archive.
+            self._integrate(sim, nxt, False)
+            end = self._comet_activity_set(sim, nxt)
+            masses = {}
+            for name in names:
+                i = idx[name]
+                cfg = self.system.bodies[name].extra["comet"]
+                from o2xygen.comet import apply_mass_loss
+                rate = 0.5 * (activity[name]["mass_loss_kg_s"]
+                              + end[name]["mass_loss_kg_s"])
+                new = apply_mass_loss(float(reb.particles[i].m),
+                                      cfg["dry_mass_kg"], rate, nxt - prev)
+                if new != float(reb.particles[i].m):
+                    masses[name] = new
+            if masses:
+                if is_live:
+                    sim.update_masses(masses, record_wind=True)
+                else:
+                    update_sim_masses(sim, idx, masses, wind, record_wind=True)
+            if is_live and record and checkpoint is not None and nxt < t_to \
+                    and np.isclose(nxt, checkpoint, rtol=1e-12, atol=1e-6):
+                sim.record_checkpoint()
+            prev = nxt
+
     def _evolve_between(self, t_from: float, t_to: float,
                         record: bool = True) -> None:
         """Apply adiabatic stellar evolution on cadence stops in (t_from, t_to].
@@ -287,7 +429,7 @@ class Workspace:
         prev = t_from
         while True:
             t_stop = float(min(tau, t_to))
-            self._integrate(sim, t_stop, record)
+            self._evolve_comets_between(sim, prev, t_stop, record, wind)
             props = self._star_props_at(t_stop)
             if props:
                 self._conserve_structural_spin(props, particles, idx,
@@ -302,6 +444,13 @@ class Workspace:
                 radii.update({k: float(v["radius_m"])
                               for k, v in props.items()})
             self._apply_tides(sim, prev, t_stop, spins, radii=radii)
+            if record and is_live and self._comet_names():
+                cadence = sim.checkpoint_every_s
+                boundary = round(t_stop / cadence) * cadence
+                if np.isclose(t_stop, boundary, rtol=1e-12, atol=1e-6):
+                    # Final boundary snapshots include comet loss, stellar mass
+                    # events, structural spin and tides at this SAME epoch.
+                    sim.record_checkpoint()
             prev = t_stop
             if t_stop >= t_to:
                 break
@@ -522,6 +671,17 @@ class Workspace:
                 "radius_m": float(p["radius_m"]) if p else float(s.radius_m),
                 "luminosity_w": float(p["luminosity_w"]) if p else float(s.luminosity_w),
             }
+        comets = {}
+        if self._comet_names():
+            from o2xygen.comet import tail_activity_state
+            tail_states = {n: (pos_arr[i], vel_arr[i])
+                           for i, n in enumerate(names_order)}
+            tail_lum = {s.name: stars[s.name]["luminosity_w"]
+                        for s in self.system.stars()}
+            for n in self._comet_names():
+                comets[n] = tail_activity_state(
+                    self.system.bodies[n], tail_states, self.system.stars(),
+                    tail_lum, current_mass_kg=float(ps[idx[n]].m))
         conservation = self._conservation_dict(
             names_order, ms, pos_arr, vel_arr, spins, props, wind, t_s)
         return {
@@ -530,6 +690,7 @@ class Workspace:
             "bodies": bodies,
             "elements": elements,
             "stars": stars,
+            "comets": comets,
             "spins": spin_json,
             "conservation": conservation,
             "luminosity_w": {s.name: stars[s.name]["luminosity_w"]
@@ -566,7 +727,9 @@ class Workspace:
                 w = spins[n]["w"]
                 rate = float(np.linalg.norm(w))
                 axis = w / rate if rate > 1e-30 else b.spin_axis
-                out.add(Body(n, b.kind, mass_kg=b.mass_kg,
+                current_mass = b.mass_kg if b.kind == STAR else float(
+                    self.sim.sim.particles[self.sim._index[n]].m)
+                out.add(Body(n, b.kind, mass_kg=current_mass,
                              pos0=states[n][0].copy(), vel0=states[n][1].copy(),
                              radius_m=b.radius_m, albedo=b.albedo,
                              luminosity_w=b.luminosity_w,

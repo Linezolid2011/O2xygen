@@ -27,7 +27,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     <div class="editor-columns"><div class="editor-main">
       <section class="editor-card"><div class="sec-title">物理与外观</div>
         <div class="form-grid">
-          <label>质量 (M⊕)<input id="ns-mass" type="number" min="0" step="any"></label>
+          <label><span id="ns-mass-label">质量 (M⊕)</span><input id="ns-mass" type="number" min="0" step="any"></label>
           <label>反照率<input id="ns-albedo" type="number" min="0" max="1" step="any"></label>
         </div>
         <div class="bb-label">显示颜色（RGB · sRGB · 0–255）</div>
@@ -37,6 +37,15 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
           <label>B<input id="ns-color-b" type="number" min="0" max="255" step="any"></label>
         </div>
         <div class="note">目录圆点、球体与烟迹使用同一 RGB。反照率控制反射强弱，不是自发光。</div>
+      </section>
+      <section class="editor-card" id="ns-comet-card" hidden><div class="sec-title">彗星活动 · 水冰升华</div>
+        <div class="form-grid">
+          <label>活动面积比例<input id="ns-active-fraction" type="number" min="0" max="1" step="any"></label>
+          <label>初始挥发物比例<input id="ns-volatile-fraction" type="number" min="0" max="1" step="any"></label>
+          <label>尘埃 / 气体质量比<input id="ns-dust-gas" type="number" min="0" step="any"></label>
+          <label>活动强度修正<input id="ns-activity-scale" type="number" min="0" step="any"></label>
+        </div>
+        <div class="note">修改质量或挥发物比例会建立新的库存基线；只改活动参数不会补回已耗尽挥发物。</div>
       </section>
       <section class="editor-card"><div class="sec-title">自转（北极 = 自转轴方向）</div>
         <div class="form-grid"><label>周期 (h；0 = 不转)<input id="ns-period" type="number" step="any"></label>
@@ -79,7 +88,14 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     });
     $("ns-spectra").append(sec,grid);
   }
-  let name=null,atmosphere=null,busy=false;
+  let name=null,currentKind=null,atmosphere=null,busy=false,loaded=false,loadSerial=0;
+  function syncActions() {
+    const disabled=busy||!loaded;
+    $("ns-save").disabled=disabled;
+    $("ns-delete").disabled=disabled;
+    $("ns-preview").disabled=disabled;
+    root.setAttribute("aria-busy",String(busy||(!loaded&&!root.hidden)));
+  }
   function syncAtmosphere() {
     const enabled=$("ns-has-atm").checked;
     root.querySelectorAll("[data-atm],[data-spectrum],#ns-composition,#ns-surface-model")
@@ -97,6 +113,8 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     syncAtmosphere();
   }
   function payload() {
+    if(!loaded||!name||!["body","comet"].includes(currentKind))
+      throw Error("天体参数尚未加载完成，不能保存");
     const vals=["ns-period","ns-phase","ns-axis-x","ns-axis-y","ns-axis-z"].map(id=>Number($(id).value));
     if(vals.some(x=>!Number.isFinite(x)))throw Error("自转参数必须是有限数值");
     const mass=Number($("ns-mass").value),albedo=Number($("ns-albedo").value);
@@ -104,8 +122,27 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     if(!Number.isFinite(mass)||mass<=0||!Number.isFinite(albedo)||albedo<0||albedo>1)
       throw Error("质量须为正，反照率须在 0–1");
     if(rgb.some(x=>!Number.isFinite(x)||x<0||x>1))throw Error("RGB 须在 0–255 内");
-    const out={name,mass_earth:mass,albedo,color_rgb:rgb,
+    const out={name,albedo,color_rgb:rgb,
       spin_period_h:vals[0],spin_phase_deg:vals[1],spin_axis:vals.slice(2)};
+    if(currentKind === "comet") {
+      out.mass_kg=mass;
+      const cometNumber=(id)=>{
+        const raw=$(id).value.trim();
+        if(!raw)throw Error("彗星活动参数不能为空；0 必须显式输入");
+        return Number(raw);
+      };
+      const comet={
+        active_fraction:cometNumber("ns-active-fraction"),
+        volatile_fraction:cometNumber("ns-volatile-fraction"),
+        dust_to_gas:cometNumber("ns-dust-gas"),
+        activity_scale:cometNumber("ns-activity-scale"),
+      };
+      if(Object.values(comet).some(x=>!Number.isFinite(x)))
+        throw Error("彗星活动参数必须是有限数值");
+      out.comet=comet;
+    } else {
+      out.mass_earth=mass;
+    }
     if(!$("ns-has-atm").checked){out.atmosphere=null;return out;}
     const a={model:"spherical_exponential",surface_model:$("ns-surface-model").value,composition:{}};
     for(const [key,,scale=1] of FIELDS){const v=Number($("ns-basic").querySelector(`[data-atm="${key}"]`).value)/scale;if(!Number.isFinite(v))throw Error("大气参数必须为有限数值");a[key]=v;}
@@ -119,19 +156,35 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     out.atmosphere=a;return out;
   }
   async function preview() {
-    if(busy)return;
-    const p=payload();$("ns-preview").disabled=true;$("ns-status").textContent="";
+    if(busy||!loaded)return;
+    const p=payload();busy=true;syncActions();$("ns-status").textContent="";
     try {const r=await api.bodyPreview(p);$("ns-tau").textContent=r.zenith_optical_depth?.map(x=>Number(x).toExponential(3)).join(" / ")??"无大气";}
-    catch(e){$("ns-status").textContent=e.message;}finally{$("ns-preview").disabled=false;}
+    catch(e){$("ns-status").textContent=e.message;}finally{busy=false;syncActions();}
   }
   async function open(bodyName) {
-    name=bodyName;busy=false;root.hidden=false;$("ns-status").textContent="";$("ns-delete").disabled=false;
+    if(busy)return;
+    const serial=++loadSerial;
+    name=bodyName;currentKind=null;loaded=false;root.hidden=false;
+    $("ns-title").textContent=bodyName;
+    $("ns-mass").value="";$("ns-comet-card").hidden=true;
+    $("ns-status").textContent="正在读取天体参数…";
+    setAtmosphere(null);syncActions();
     try {
-      const d=await api.body(name),b=d.body;
-      if(name!==bodyName)return;
+      const d=await api.body(bodyName),b=d.body;
+      if(serial!==loadSerial||name!==bodyName)return;
+      currentKind=b.kind;
       $("ns-title").textContent=b.name;
-      $("ns-mass").value=b.mass_kg/5.9722e24;
+      $("ns-mass-label").textContent=currentKind === "comet" ? "当前质量 (kg)" : "质量 (M⊕)";
+      $("ns-comet-card").hidden=currentKind !== "comet";
+      $("ns-mass").value=currentKind === "comet" ? b.mass_kg : b.mass_kg/5.9722e24;
       $("ns-albedo").value=b.albedo;
+      if(currentKind === "comet") {
+        const c=b.extra?.comet??{};
+        $("ns-active-fraction").value=c.active_fraction??0.1;
+        $("ns-volatile-fraction").value=c.volatile_fraction??0.5;
+        $("ns-dust-gas").value=c.dust_to_gas??1.0;
+        $("ns-activity-scale").value=c.activity_scale??1.0;
+      }
       (b.extra?.color_rgb??DEFAULT_BODY_RGB).forEach((value,i)=>{
         $(`ns-color-${["r","g","b"][i]}`).value=Number((value*255).toFixed(2));
       });
@@ -139,32 +192,54 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
       $("ns-phase").value=(b.spin_phase_rad??0)*180/Math.PI;
       ["x","y","z"].forEach((c,i)=>{$(`ns-axis-${c}`).value=b.spin_axis[i];});
       setAtmosphere(b.extra?.atmosphere??null);
-    }catch(e){$("ns-status").textContent=e.message;}
+      loaded=true;$("ns-status").textContent="";
+    }catch(e){
+      if(serial===loadSerial&&name===bodyName)$("ns-status").textContent=e.message;
+    }finally{
+      if(serial===loadSerial)syncActions();
+    }
   }
-  function close(){if(!busy){root.hidden=true;name=null;}}
+  function close(){if(!busy){loadSerial++;loaded=false;currentKind=null;root.hidden=true;name=null;syncActions();}}
   $("ns-close").addEventListener("click",close);
   $("ns-has-atm").addEventListener("change",async()=>{
+    const serial=loadSerial;
     if($("ns-has-atm").checked&&!atmosphere){
-      try{setAtmosphere((await api.atmosphereDefaults()).atmosphere);}catch(e){$("ns-status").textContent=e.message;$("ns-has-atm").checked=false;}
+      try{
+        const value=(await api.atmosphereDefaults()).atmosphere;
+        if(serial!==loadSerial)return;
+        setAtmosphere(value);
+      }catch(e){
+        if(serial!==loadSerial)return;
+        $("ns-status").textContent=e.message;$("ns-has-atm").checked=false;
+      }
     }
-    syncAtmosphere();
+    if(serial===loadSerial)syncAtmosphere();
   });
   $("ns-preview").addEventListener("click",async()=>{
     try{await preview();}catch(e){$("ns-status").textContent=e.message;}
   });
   $("ns-delete").addEventListener("click",async()=>{
-    if(busy||!name)return;
-    busy=true;$("ns-delete").disabled=true;$("ns-save").disabled=true;$("ns-status").textContent="";
+    if(busy||!loaded||!name)return;
+    busy=true;syncActions();$("ns-status").textContent="";
     try{await onDelete?.(name);}
     catch(e){$("ns-status").textContent=e.message;}
-    finally{busy=false;$("ns-delete").disabled=false;$("ns-save").disabled=false;}
+    finally{busy=false;syncActions();}
   });
   $("ns-save").addEventListener("click",async()=>{
-    if(busy)return;
+    if(busy||!loaded||!name)return;
     let p;try{p=payload();}catch(e){$("ns-status").textContent=e.message;return;}
-    busy=true;$("ns-save").disabled=true;$("ns-delete").disabled=true;$("ns-status").textContent="正在保存…";
-    try{const r=await api.bodyEdit(p);const local=system.bodies.find(b=>b.name===name);if(local)Object.assign(local,r.body);root.hidden=true;name=null;onCommitted?.(r.body);}
-    catch(e){$("ns-status").textContent=e.message;}finally{busy=false;$("ns-save").disabled=false;$("ns-delete").disabled=false;}
+    const savedName=name;
+    busy=true;syncActions();$("ns-status").textContent="正在保存…";
+    try{
+      const r=await api.bodyEdit(p);
+      const local=system.bodies.find(b=>b.name===savedName);
+      if(local)Object.assign(local,r.body);
+      loadSerial++;loaded=false;currentKind=null;root.hidden=true;name=null;
+      onCommitted?.(r.body);
+    }
+    catch(e){$("ns-status").textContent=e.message;}
+    finally{busy=false;syncActions();}
   });
+  syncActions();
   return {open,close,get isOpen(){return !root.hidden;}};
 }

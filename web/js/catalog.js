@@ -34,7 +34,7 @@ export function buildCatalog(system, onSelect) {
       bname.textContent = b.name;
       const bkind = document.createElement("span");
       bkind.className = "bkind";
-      bkind.textContent = b.kind === "star" ? "恒星" : "天体";
+      bkind.textContent = b.kind === "star" ? "恒星" : b.kind === "comet" ? "彗星" : "天体";
       li.append(mark, dot, bname, bkind);
       li.style.paddingLeft = "10px";
       li.addEventListener("click", () => onSelect(b.name));

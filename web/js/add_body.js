@@ -88,6 +88,7 @@ export function initBodyBuilder({ system, onCommitted }) {
             <div class="mode-switch bb-switch" data-switch="kind" aria-label="天体类型">
               <button type="button" class="pill" data-value="star">恒星</button>
               <button type="button" class="pill" data-value="body">非恒星</button>
+              <button type="button" class="pill" data-value="comet">彗星</button>
             </div>
           </div>
           <label class="bb-field">名称
@@ -205,6 +206,25 @@ export function initBodyBuilder({ system, onCommitted }) {
           <div class="bb-kv"><span>平均密度</span><output data-out="body-density">—</output></div>
           <div class="bb-kv"><span>表面重力</span><output data-out="body-gravity">—</output></div>
           <div class="bb-kv"><span>逃逸速度</span><output data-out="body-escape">—</output></div>
+        </section>
+
+        <section class="bb-card" data-kind-section="comet" hidden>
+          <div class="bb-section-title">彗星活动 · 水冰升华</div>
+          <div class="bb-grid">
+            <label class="bb-field">活动面积比例
+              <input type="number" data-field="active_fraction" min="0" max="1" step="any">
+            </label>
+            <label class="bb-field">初始挥发物比例
+              <input type="number" data-field="volatile_fraction" min="0" max="1" step="any">
+            </label>
+            <label class="bb-field">尘埃 / 气体质量比
+              <input type="number" data-field="dust_to_gas" min="0" step="any">
+            </label>
+            <label class="bb-field">活动强度修正
+              <input type="number" data-field="activity_scale" min="0" step="any">
+            </label>
+          </div>
+          <div class="bb-note">由 N-body 位置与恒星光度计算产气、尘埃和质量损失；挥发物耗尽后保留惰性彗核。普通非恒星不参与此模型。</div>
         </section>
 
         <section class="bb-card" data-placement-section="direct" hidden>
@@ -348,6 +368,10 @@ export function initBodyBuilder({ system, onCommitted }) {
       mass_value: 1.0,
       mass_unit: "earth",
       albedo: 0.1,
+      active_fraction: 0.1,
+      volatile_fraction: 0.5,
+      dust_to_gas: 1.0,
+      activity_scale: 1.0,
       radius_value: 1.0,
       radius_unit: "earth",
       x_au: 1.0,
@@ -393,7 +417,8 @@ export function initBodyBuilder({ system, onCommitted }) {
       const text = document.createElement("span");
       text.textContent = body.name;
       const kind = document.createElement("small");
-      kind.textContent = body.kind === "star" ? "恒星" : "天体";
+      kind.textContent = body.kind === "star" ? "恒星" :
+        body.kind === "comet" ? "彗星" : "天体";
       label.append(radio, text, kind);
       parentsBox.appendChild(label);
     }
@@ -422,7 +447,9 @@ export function initBodyBuilder({ system, onCommitted }) {
       }
     }
     for (const card of root.querySelectorAll("[data-kind-section]")) {
-      card.hidden = card.dataset.kindSection !== draft.kind;
+      const section = card.dataset.kindSection;
+      card.hidden = section !== draft.kind &&
+        !(section === "body" && draft.kind === "comet");
     }
     for (const card of root.querySelectorAll("[data-placement-section]")) {
       card.hidden = card.dataset.placementSection !== draft.placement;
@@ -466,6 +493,14 @@ export function initBodyBuilder({ system, onCommitted }) {
         spin_phase_deg: draft.spin_phase_deg,
         spin_axis: [...draft.spin_axis],
       });
+      if (draft.kind === "comet") {
+        p.comet = {
+          active_fraction: draft.active_fraction,
+          volatile_fraction: draft.volatile_fraction,
+          dust_to_gas: draft.dust_to_gas,
+          activity_scale: draft.activity_scale,
+        };
+      }
     }
     if (draft.placement === "direct") {
       Object.assign(p, {
@@ -496,6 +531,7 @@ export function initBodyBuilder({ system, onCommitted }) {
     if (p.placement === "orbit" && !p.parent) return "请选择一个已有参考天体";
     const numbers = Object.values(p).filter((v) => typeof v === "number");
     if (p.spin_axis) numbers.push(...p.spin_axis);
+    if (p.comet) numbers.push(...Object.values(p.comet));
     return numbers.every(Number.isFinite) ? "" : "所有数值参数必须为有效数值";
   }
 
@@ -577,7 +613,15 @@ export function initBodyBuilder({ system, onCommitted }) {
       if (!button || committing) return;
       const key = group.dataset.switch;
       if (draft[key] === button.dataset.value) return;
+      const previous = draft[key];
       draft[key] = button.dataset.value;
+      if (key === "kind" && draft.kind === "comet" && previous !== "comet") {
+        Object.assign(draft, {
+          name: "新彗星", mass_value: 1e12, mass_unit: "kg",
+          radius_value: 1.0, radius_unit: "km", albedo: 0.04,
+          a_value: 3.0, a_unit: "au", e: 0.65,
+        });
+      }
       syncControls();
       schedulePreview();
     });

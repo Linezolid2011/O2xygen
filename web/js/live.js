@@ -47,6 +47,7 @@ function distance(value) {
 function kindLabel(kind) {
   if (kind === "star") return "恒星";
   if (kind === "body") return "天体";
+  if (kind === "comet") return "彗星";
   return kind || "天体";
 }
 

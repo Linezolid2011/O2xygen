@@ -4,10 +4,10 @@ A world is a FLAT N-body system. No hierarchy, no moons: bodies are either
 stars or non-stars, each with Cartesian initial conditions. Keplerian
 elements are a placement tool, never stored.
 
-Schema v3 (v1/v2 remain readable; missing wind/points use empty baselines):
+Schema v4 (v1–v3 remain readable; missing wind/points use empty baselines):
 {
   "format": "o2xygen-world",
-  "version": 3,
+  "version": 4,
   "name": "...",
   "observations": [{"name", "body", "latitude_deg", "longitude_deg"}],
   # Non-star extra.atmosphere stores spherical exponential-shell optical inputs.
@@ -25,7 +25,7 @@ Schema v3 (v1/v2 remain readable; missing wind/points use empty baselines):
     "world_to_icrs_quat_wxyz": [w,x,y,z]
   },
   "bodies": [
-    {"name", "kind": "star"|"body",
+    {"name", "kind": "star"|"body"|"comet",
      "mass_kg" (non-star only),
      "pos0_m": [x,y,z], "vel0_m": [x,y,z],
      "spin_axis": [x,y,z],               # unit vector, inertial frame
@@ -37,7 +37,8 @@ Schema v3 (v1/v2 remain readable; missing wind/points use empty baselines):
      "radius_m": ..., "albedo": ...,
      # both kinds:
      "extra": {...}}                     # free-form metadata (cmf, ring, atm,
-                                         # love_k2, tidal_dt_s, ...)
+                                         # love_k2, tidal_dt_s, ...); comet
+                                         # activity inputs live in extra.comet
   ]
 }
 Time origin: t = 0 by definition; displays convert seconds to a uniform
@@ -50,12 +51,12 @@ import numpy as np
 from pathlib import Path
 
 from .constants import M_SUN
-from .system import System, Body, STAR, BODY
+from .system import System, Body, STAR, BODY, COMET
 from .astroframe import normalize_astro_frame
 from .wind import WindLedger
 
 FORMAT = "o2xygen-world"
-VERSION = 3
+VERSION = 4
 
 
 def _json_safe(x):
@@ -124,6 +125,10 @@ def system_to_dict(system: System) -> dict:
                 if "color_rgb" in extra:
                     from .appearance import normalize_color_rgb
                     extra["color_rgb"] = normalize_color_rgb(extra["color_rgb"])
+                if b.kind == COMET:
+                    from .comet import normalize_comet_config
+                    extra["comet"] = normalize_comet_config(
+                        extra.get("comet"), mass_kg=b.mass_kg)
             if extra:
                 d["extra"] = _json_safe(extra)
             else:
@@ -158,7 +163,7 @@ def dict_to_system(d: dict) -> System:
     system.wind = WindLedger.from_dict(d.get("wind"))
     for bd in d["bodies"]:
         kind = bd["kind"]
-        if kind not in (STAR, BODY):
+        if kind not in (STAR, BODY, COMET):
             raise ValueError(f"body {bd['name']!r}: bad kind {kind!r}")
         # free-form metadata first; the authoritative schema fields below
         # always win over any stale duplicates inside extra
@@ -187,6 +192,10 @@ def dict_to_system(d: dict) -> System:
             if "color_rgb" in extra:
                 from .appearance import normalize_color_rgb
                 extra["color_rgb"] = normalize_color_rgb(extra["color_rgb"])
+            if kind == COMET:
+                from .comet import normalize_comet_config
+                extra["comet"] = normalize_comet_config(
+                    extra.get("comet"), mass_kg=mass_kg)
         system.add(Body(
             bd["name"], kind,
             mass_kg=mass_kg,

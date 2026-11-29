@@ -5,6 +5,7 @@ import * as THREE from "three";
 import { blackbodyInfo, bvColor, bodySrgb, STAR_FIELD_VERTEX,
   STAR_FIELD_FRAGMENT, STAR_RADIANCE_UNIT, TONE_GLSL,
   photopicLuminance, clamp } from "./color.js";
+import { createCometVisuals } from "./comet_visual.js";
 
 const EARTH_FLUX = 1361.0;
 
@@ -281,6 +282,14 @@ export class SurfaceSky {
     const ground=data.atmosphere?.ground_albedo??[0.16,0.16,0.16];
     this.uniforms.uGround.value.set(...ground);
     for(const b of data.bodies) {
+      if(b.kind === "comet") {
+        // A tail can remain above the horizon after its nucleus sets. Add its
+        // independently clipped meshes before the whole-nucleus visibility guard.
+        for(const mesh of createCometVisuals(
+          b, o, this.transmittanceSpectrum(b.direction_enu))) {
+          this.worldScene.add(mesh);
+        }
+      }
       if(!b.above_horizon || b.occluded_by?.length)continue;
       const distance=b.distance_m;
       const radius=Math.max(distance*Math.tan(b.angular_radius_rad),distance*0.00012);
@@ -307,10 +316,21 @@ export class SurfaceSky {
           uTransmittance:{value:new THREE.Vector3(...this.transmittanceSpectrum(b.direction_enu))},
           uRadiance:{value:intensity},
         },
-        vertexShader:`varying vec3 vNormal;void main(){vNormal=normal;
-          gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
-        fragmentShader:`uniform vec3 uColor;uniform vec3 uTransmittance;uniform float uRadiance;
-          void main(){gl_FragColor=vec4(uColor*uTransmittance*uRadiance,1.0);}`,
+        vertexShader:`
+          #include <common>
+          #include <logdepthbuf_pars_vertex>
+          varying vec3 vNormal;
+          void main(){vNormal=normal;
+            gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);
+            #include <logdepthbuf_vertex>
+          }`,
+        fragmentShader:`
+          #include <logdepthbuf_pars_fragment>
+          uniform vec3 uColor;uniform vec3 uTransmittance;uniform float uRadiance;
+          void main(){
+            #include <logdepthbuf_fragment>
+            gl_FragColor=vec4(uColor*uTransmittance*uRadiance,1.0);
+          }`,
         toneMapped:false,transparent:false,depthWrite:true,
       });
       const mesh=new THREE.Mesh(new THREE.SphereGeometry(radius,48,32),material);

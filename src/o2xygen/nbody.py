@@ -315,6 +315,26 @@ class NBodySimulation:
         if self.sim.t != t_s:
             self.sim.integrate(t_s, exact_finish_time=1)
 
+    def record_checkpoint(self) -> None:
+        """Archive the CURRENT post-operator state at the current sim time.
+
+        Comet activity is operator-split: REBOUND must not archive the middle
+        of a production interval before its mass/wind update.  Workspace aligns
+        activity stops to cadence boundaries and calls this only after all
+        mass/spin/tide operators for that boundary have been applied.  Replacing
+        a same-time entry also makes post-evolution settlement idempotent.
+        """
+        t_s = float(self.sim.t)
+        snap = self._snapshot()
+        if self._cp_times and self._cp_times[-1] == t_s:
+            self._cp_snaps[-1] = snap
+        else:
+            self._cp_times.append(t_s)
+            self._cp_snaps.append(snap)
+        if len(self._cp_times) > MAX_CHECKPOINTS:
+            self._cp_times, self._cp_snaps = _thin_checkpoints(
+                self._cp_times, self._cp_snaps)
+
     # --------------------------------------------------------- physics hooks
     def update_masses(self, mass_kg: dict[str, float],
                       record_wind: bool = True) -> None:

@@ -20,7 +20,7 @@ def test_v3_point_is_only_name_body_lat_lon_and_legacy_loads():
     s.observation_points = [{"name":"zero", "body":"P",
                             "latitude_deg":0, "longitude_deg":0}]
     raw = system_to_dict(s)
-    assert raw["version"] == 3
+    assert raw["version"] == 4
     assert raw["observations"] == [{"name":"zero", "body":"P",
                                    "latitude_deg":0.0, "longitude_deg":0.0}]
     assert set(raw["observations"][0]) == {"name","body","latitude_deg","longitude_deg"}

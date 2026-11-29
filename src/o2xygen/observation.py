@@ -52,7 +52,7 @@ def validate_points(values, bodies) -> list[dict]:
         b = bodies.get(p["body"])
         if b is None:
             raise ValueError(f"observation point {p['name']!r}: unknown body {p['body']!r}")
-        if b.kind != "body":
+        if b.kind not in ("body", "comet"):
             raise ValueError("observation points are supported only on non-stellar bodies")
         if not (math.isfinite(b.radius_m) and b.radius_m > 0.0):
             raise ValueError(f"observation host {b.name!r} must have a positive radius")

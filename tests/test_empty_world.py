@@ -46,7 +46,7 @@ def test_blank_archive_is_materialized_on_open(tmp_path, monkeypatch):
     assert system.name == "空白世界" and system.bodies == {}
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["format"] == "o2xygen-world"
-    assert saved["version"] == 3 and saved["bodies"] == []
+    assert saved["version"] == 4 and saved["bodies"] == []
 
 
 def test_empty_world_load_api_and_initial_world_selection(tmp_path, monkeypatch):

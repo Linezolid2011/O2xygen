@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT / "server"))
 
 from o2xygen.constants import AU, DAY, L_SUN, M_EARTH, M_SUN, R_EARTH_MEAN, R_SUN, gm, G
 from o2xygen.kepler import Elements, elements_to_state
-from o2xygen.system import System, Body, STAR, BODY
+from o2xygen.system import System, Body, STAR, BODY, COMET
 from o2xygen.temperature import equilibrium_temperature
 from o2xygen.nbody import IntegrateBudgetExceeded
 from o2xygen import mass_radius, structure as struct_mod
@@ -202,7 +202,7 @@ def _load_system(name: str) -> System:
     except ValueError as e:
         raise HttpError(400, f"世界存档 '{name}' 无效: {e}") from e
     if not path.read_text(encoding="utf-8-sig").strip():
-        # Opening a blank archive initializes it to a real schema-v3 save.
+        # Opening a blank archive initializes it to a real schema-v4 save.
         world_mod.save_world(system, path)
     return system
 
@@ -233,7 +233,8 @@ def _rebuild(system: System, name: str) -> None:
 def body_json(b: Body, properties_ready: bool = True) -> dict:
     d = {
         "name": b.name, "kind": b.kind,
-        "kind_label": "恒星" if b.kind == STAR else "天体",
+        "kind_label": ("恒星" if b.kind == STAR else
+                       "彗星" if b.kind == COMET else "天体"),
         "mass_kg": b.mass_kg, "radius_m": b.radius_m,
         "albedo": b.albedo,
         "rotation_period_s": b.rotation_period_s,
@@ -244,6 +245,10 @@ def body_json(b: Body, properties_ready: bool = True) -> dict:
         "extra": b.extra,
         "properties_ready": bool(properties_ready),
     }
+    if b.kind == COMET and b.name in WS.sim._index:
+        # Comet mass is dynamical output; the catalog still holds its epoch
+        # input and must not resurrect lost volatiles in UI or autosaves.
+        d["mass_kg"] = float(WS.sim.sim.particles[WS.sim._index[b.name]].m)
     if b.kind == STAR and not properties_ready:
         # A MIST seed is not the current stellar mass, and an unloaded radius
         # is zero. Expose neither as a physical output during staged startup.
@@ -364,6 +369,7 @@ def api_get_body(name, query):
         "period_days": None if osc is None else osc["period_days"],
         "osculating": osc,
         "wdcool_input": cool_input,
+        "comet": got["snapshot"].get("comets", {}).get(name),
     }
 
 
@@ -647,16 +653,23 @@ def api_body_edit(body):
     b = SYSTEM.bodies.get(name)
     if b is None:
         raise HttpError(404, f"no body '{name}'")
-    if b.kind != BODY:
+    if b.kind not in (BODY, COMET):
         raise HttpError(400, "此接口仅编辑非恒星天体")
     period_h = _body_float(body, "spin_period_h", (b.rotation_period_s or 0) / 3600)
     phase_deg = _body_float(body, "spin_phase_deg", np.degrees(b.spin_phase_rad))
-    mass_earth = _body_float(body, "mass_earth", b.mass_kg / M_EARTH)
+    mass_kg_input = _body_float(body, "mass_kg", None)
+    current_particle_mass = float(
+        WS.sim.sim.particles[WS.sim._index[name]].m)
+    default_mass = current_particle_mass if b.kind == COMET else b.mass_kg
+    mass_earth = _body_float(body, "mass_earth", default_mass / M_EARTH)
     albedo = _body_float(body, "albedo", b.albedo)
-    _finite([period_h, phase_deg, mass_earth, albedo])
+    _finite([period_h, phase_deg, albedo] +
+            ([mass_kg_input] if mass_kg_input is not None else [mass_earth]))
     if period_h < 0.0:
         raise HttpError(400, "自转周期不得为负；0 表示不自转")
-    if mass_earth <= 0.0 or not 0.0 <= albedo <= 1.0:
+    if (mass_kg_input is not None and mass_kg_input <= 0.0) \
+            or (mass_kg_input is None and mass_earth <= 0.0) \
+            or not 0.0 <= albedo <= 1.0:
         raise HttpError(400, "质量须为正，反照率须在 0–1")
     try:
         color_rgb = normalize_color_rgb(body.get("color_rgb", b.extra.get("color_rgb")))
@@ -671,6 +684,27 @@ def api_body_edit(body):
         atmosphere = normalize_atmosphere(atmosphere)
     except ValueError as e:
         raise HttpError(400, str(e))
+    mass_kg = mass_kg_input if mass_kg_input is not None else mass_earth * M_EARTH
+    comet_config = None
+    if b.kind == COMET:
+        from o2xygen.comet import normalize_comet_config
+        old_cfg = b.extra.get("comet", {})
+        draft_cfg = dict(old_cfg)
+        requested_cfg = body.get("comet", {})
+        if not isinstance(requested_cfg, dict):
+            raise HttpError(400, "comet 参数必须是对象")
+        draft_cfg.update(requested_cfg)
+        # A mass/volatile-fraction edit defines a new inventory baseline.
+        # Other activity edits must NOT refill an already exhausted nucleus.
+        try:
+            reset_inventory = mass_kg != current_particle_mass or (
+                "volatile_fraction" in requested_cfg and
+                float(requested_cfg["volatile_fraction"]) !=
+                float(old_cfg.get("volatile_fraction", 0.5)))
+            comet_config = normalize_comet_config(
+                draft_cfg, mass_kg=mass_kg, reset_inventory=reset_inventory)
+        except (TypeError, ValueError) as e:
+            raise HttpError(400, str(e))
     with WS.lock:
         # Editing spin creates a new phase definition at the CURRENT live
         # epoch, not at the old save epoch. Snapshot rebasing preserves it.
@@ -679,7 +713,6 @@ def api_body_edit(body):
         spins = WS._spin_map(WS.sim.t_s)
         spins[name] = {"w": b.spin_vector(), "phase": b.spin_phase_rad}
         WS._write_live_spins(spins, WS.sim.t_s)
-        mass_kg = mass_earth * M_EARTH
         particle = WS.sim.sim.particles[WS.sim._index[name]]
         if float(particle.m) != mass_kg:
             WS.sim.update_masses({name: mass_kg}, record_wind=False)
@@ -689,6 +722,8 @@ def api_body_edit(body):
         b.mass_kg = mass_kg
         b.albedo = albedo
         b.extra["color_rgb"] = color_rgb
+        if comet_config is not None:
+            b.extra["comet"] = comet_config
         if atmosphere is None:
             b.extra.pop("atmosphere", None)
         else:
@@ -701,7 +736,7 @@ def api_body_preview(body):
     """Validate a non-star draft; no catalog, simulation or file mutation."""
     name = _body_str(body, "name", required=True)
     b = SYSTEM.bodies.get(name)
-    if b is None or b.kind != BODY:
+    if b is None or b.kind not in (BODY, COMET):
         raise HttpError(404, "no non-stellar body for preview")
     try:
         atmosphere = normalize_atmosphere(body.get("atmosphere"))
@@ -783,8 +818,8 @@ def _body_draft(data: dict):
     """Validate a candidate's intrinsic inputs without changing the world."""
     name = _body_str(data, "name", required=True).strip()
     kind = _body_str(data, "kind", BODY)
-    if not name or kind not in (STAR, BODY):
-        raise HttpError(400, "名称不能为空,类型须为恒星或非恒星")
+    if not name or kind not in (STAR, BODY, COMET):
+        raise HttpError(400, "名称不能为空,类型须为恒星、非恒星或彗星")
     if name in SYSTEM.bodies:
         raise HttpError(400, "名称已存在")
     star_out = nonstar_out = None
@@ -865,10 +900,17 @@ def _body_draft(data: dict):
                 mv * (M_EARTH if mu == "earth" else M_JUPITER))
         radius = rv * R_EARTH_MEAN if ru == "earth" else rv * 1000.0
         rho = 3.0 * mass / (4.0 * np.pi * radius**3)
-        candidate = Body(name, BODY, mass_kg=mass, radius_m=radius,
+        candidate = Body(name, kind, mass_kg=mass, radius_m=radius,
                          albedo=albedo, spin_axis=axis,
                          spin_rate_rad_s=2*np.pi/(period_h*3600) if period_h else 0.0,
                          spin_phase_rad=np.radians(phase_deg))
+        if kind == COMET:
+            from o2xygen.comet import normalize_comet_config
+            try:
+                candidate.extra["comet"] = normalize_comet_config(
+                    data.get("comet"), mass_kg=mass, reset_inventory=True)
+            except (TypeError, ValueError) as e:
+                raise HttpError(400, str(e))
         try:
             candidate.extra["color_rgb"] = normalize_color_rgb(data.get("color_rgb"))
         except ValueError as e:
@@ -1335,6 +1377,9 @@ def api_get_observation(query):
     # invented altitude input. The named point itself remains only lat/lon.
     obs = frame["surface_m"] + frame["up"] * 0.01
     states = {n: np.asarray(v["p"], dtype=float) for n, v in snap["bodies"].items()}
+    tail_states = {n: (np.asarray(v["p"], dtype=float),
+                       np.asarray(v["v"], dtype=float))
+                   for n, v in snap["bodies"].items()}
     radii = {n: (snap["stars"].get(n, {}).get("radius_m", SYSTEM.bodies[n].radius_m))
              for n in states}
     result, illumination, direct = [], {"total": 0.0}, {"total": 0.0}
@@ -1365,10 +1410,18 @@ def api_get_observation(query):
                 beam *= float(np.mean(transmission))
             direct[other.name] = beam * flux
             direct["total"] += beam * flux
+        comet_state = None
+        if other.kind == COMET:
+            from o2xygen.comet import tail_activity_state
+            comet_state = tail_activity_state(
+                other, tail_states, SYSTEM.stars(), snap["luminosity_w"],
+                observer_position=obs,
+                current_mass_kg=snap["bodies"][other.name]["m"])
         angles = enu_angles(enu)
         result.append({
             "name": other.name, "kind": other.kind,
             "position_m": states[other.name].tolist(),
+            "velocity_mps": snap["bodies"][other.name]["v"],
             "direction_world": direction.tolist(), "direction_enu": enu.tolist(),
             "distance_m": distance, "angular_radius_rad": angular,
             "above_horizon": bool(enu[2] >= 0.0), "occluded_by": occult,
@@ -1377,6 +1430,7 @@ def api_get_observation(query):
             "spectrum_rgb": spectrum_rgb(snap["stars"][other.name]["teff_k"])
                 if other.kind == STAR else [1.0, 1.0, 1.0],
             **angles,
+            **({"comet": comet_state} if comet_state is not None else {}),
         })
     t_eq = equilibrium_temperature(illumination["total"], albedo=b.albedo,
                                    regime="fast_rotator")
@@ -1405,7 +1459,7 @@ _ATMOSPHERE_LOCK = threading.Lock()
 
 def _atmosphere_input(body_name):
     b = SYSTEM.bodies.get(body_name)
-    if b is None or b.kind != BODY:
+    if b is None or b.kind not in (BODY, COMET):
         raise HttpError(404, f"no non-stellar body '{body_name}'")
     atm = b.extra.get("atmosphere")
     if atm is None:

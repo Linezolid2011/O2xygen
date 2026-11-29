@@ -61,7 +61,7 @@ export async function showBody(name) {
   const b = ctx.system.bodies.find((x) => x.name === name);
   if (!b) return;
   $("#body-name").textContent = b.name;
-  $("#body-kind").textContent = b.kind === "star" ? "恒星" : "天体";
+  $("#body-kind").textContent = b.kind === "star" ? "恒星" : b.kind === "comet" ? "彗星" : "天体";
   $("#body-swatch").style.background = bodyHex(b);
 
   // render catalog physics immediately; the osculating/irradiation fetch
@@ -106,6 +106,7 @@ async function renderParams(b) {
   // privileged root body; state is the only truth
   const osc = lastBodyData?.osculating ?? null;
   const T = (lastBodyData && lastBodyData.period_days) ?? null;
+  const comet = lastBodyData?.comet ?? null;
   const el2 = osc ? { a_m: osc.a_m, e: osc.e, inc: osc.inc } : null;
   // re-render only when the first live fetch actually failed; a body with
   // no bound osculating orbit is a valid final state, not a pending one
@@ -123,14 +124,23 @@ async function renderParams(b) {
     </div>
     <div class="sec">
       <div class="sec-title">物理</div>
-      <div class="kv"><span class="k">质量</span><span class="v">${b.kind === "star" ? fmt(scaled(b.mass_kg, 1.98847e30), 4) + " M☉" : fmt(b.mass_kg / 5.9722e24, 3) + " M⊕"}</span></div>
-      <div class="kv"><span class="k">半径</span><span class="v">${b.kind === "star" ? fmt(scaled(b.radius_m, 6.957e8), 4) + " R☉" : fmt(b.radius_m / 6.371e6, 4) + " R⊕"}</span></div>
+      <div class="kv"><span class="k">质量</span><span class="v">${b.kind === "star" ? fmt(scaled(b.mass_kg, 1.98847e30), 4) + " M☉" : b.kind === "comet" ? fmt(b.mass_kg, 3) + " kg" : fmt(b.mass_kg / 5.9722e24, 3) + " M⊕"}</span></div>
+      <div class="kv"><span class="k">半径</span><span class="v">${b.kind === "star" ? fmt(scaled(b.radius_m, 6.957e8), 4) + " R☉" : b.kind === "comet" ? fmt(b.radius_m / 1000, 4) + " km" : fmt(b.radius_m / 6.371e6, 4) + " R⊕"}</span></div>
       ${b.rotation_period_s ? `<div class="kv"><span class="k">自转周期</span><span class="v">${fmt(b.rotation_period_s / 3600, 1)} h</span></div>` : ""}
       <div class="kv"><span class="k">自转轴</span><span class="v mono">[${(b.spin_axis ?? [0, 0, 1]).map((x) => Number(x).toFixed(3)).join(", ")}]</span></div>
       <div class="kv"><span class="k">自转角速度</span><span class="v">${Number(b.spin_rate_rad_s ?? 0).toExponential(3)} rad/s</span></div>
       ${b.kind !== "star" ? `<div class="kv"><span class="k">反照率</span><span class="v">${fmt(b.albedo, 2)}</span></div>` : ""}
       ${b.extra?.teff_k ? `<div class="kv"><span class="k">有效温度</span><span class="v accent">${fmt(b.extra.teff_k, 0)} K</span></div>` : ""}
     </div>
+    ${b.kind === "comet" ? `<div class="sec">
+      <div class="sec-title">彗星活动 · 水冰升华</div>
+      <div class="kv"><span class="k">状态</span><span class="v accent">${comet ? comet.exhausted ? "挥发物耗尽 · 惰性核" : comet.active ? "活动中" : "休眠" : "等待快照…"}</span></div>
+      <div class="kv"><span class="k">局部平衡温度</span><span class="v">${comet ? fmt(comet.equilibrium_temperature_k, 2) + " K" : "—"}</span></div>
+      <div class="kv"><span class="k">产气率</span><span class="v">${comet ? fmt(comet.gas_kg_s, 3) + " kg/s" : "—"}</span></div>
+      <div class="kv"><span class="k">尘埃产生率</span><span class="v">${comet ? fmt(comet.dust_kg_s, 3) + " kg/s" : "—"}</span></div>
+      <div class="kv"><span class="k">总质量损失率</span><span class="v">${comet ? fmt(comet.mass_loss_kg_s, 3) + " kg/s" : "—"}</span></div>
+      <div class="note">尘尾与离子尾为解析外观模型，不作为额外引力粒子；质量损失由服务端 N-body 状态驱动。</div>
+    </div>` : ""}
     <div class="sec">
       <div class="sec-title">辐照 (随轨道变化)</div>
       <div id="irradiation-live"></div>
@@ -159,11 +169,15 @@ async function refreshIrradiation(force = false) {
   catch { return; }             // transient: keep the previous irradiation readout
   if (body !== current) return;
   lastBodyData = d;
-  if (paramsNeedsRefresh) {
-    // the params tab was stuck on "等待快照…" - osculating data just arrived
+  if (paramsNeedsRefresh || d.body?.kind === "comet") {
+    // Fill a pending orbit, and keep comet activity/production/current mass
+    // live as evolution polls arrive. Rebuild also refreshes the 辐照 section.
     paramsNeedsRefresh = false;
     const b = ctx.system.bodies.find((x) => x.name === body);
-    if (b) renderParams(b);     // rebuilds (and empties) the 辐照 section
+    if (b) {
+      if (b.kind === "comet") b.mass_kg = d.body.mass_kg;
+      renderParams(b);
+    }
   }
   const el = $("#irradiation-live");
   if (!el) return;
@@ -516,7 +530,7 @@ export function onTimeChanged() {
 /* ============================== 介绍 ============================== */
 function renderIntro(b) {
   const el = $("#tab-intro");
-  const kindLabel = b.kind === "star" ? "恒星" : "天体";
+  const kindLabel = b.kind === "star" ? "恒星" : b.kind === "comet" ? "彗星" : "天体";
   const osc = lastBodyData?.osculating ?? null;
   const T = (lastBodyData && lastBodyData.period_days) ?? null;
   el.innerHTML = `
@@ -524,8 +538,8 @@ function renderIntro(b) {
       <h4>${b.name}</h4>
       <p>${kindLabel},瞬时轨道相对系统质心。</p>
       ${osc && T ? `<p>瞬时半长轴约 ${fmt(osc.a_m / AU, 2)} AU,周期约 ${fmt(T / 365.25, 2)} 年(N-body 实时状态,非固定轨道)。</p>` : ""}
-      <p>质量约 ${b.kind === "star" ? fmt(scaled(b.mass_kg, 1.98847e30), 2) + " M☉" : fmt(b.mass_kg / 5.9722e24, 2) + " M⊕"},
-      半径约 ${b.kind === "star" ? fmt(scaled(b.radius_m, 6.957e8), 3) + " R☉" : fmt(b.radius_m / 6.371e6, 4) + " R⊕"}。</p>
+      <p>质量约 ${b.kind === "star" ? fmt(scaled(b.mass_kg, 1.98847e30), 2) + " M☉" : b.kind === "comet" ? fmt(b.mass_kg, 3) + " kg" : fmt(b.mass_kg / 5.9722e24, 2) + " M⊕"},
+      半径约 ${b.kind === "star" ? fmt(scaled(b.radius_m, 6.957e8), 3) + " R☉" : b.kind === "comet" ? fmt(b.radius_m / 1000, 3) + " km" : fmt(b.radius_m / 6.371e6, 4) + " R⊕"}。</p>
       ${b.extra?.teff_k ? `<p>有效温度约 ${fmt(b.extra.teff_k, 0)} K。</p>` : ""}
       <h4>说明</h4>
       <p>本文档由引擎参数自动生成;接入 LLM 叙事层后,将在此生成完整的世界观

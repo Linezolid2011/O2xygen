@@ -13,7 +13,8 @@ import numpy as np
 from .astroframe import default_astro_frame
 from .wind import WindLedger
 
-STAR, BODY = "star", "body"
+STAR, BODY, COMET = "star", "body", "comet"
+NON_STELLAR = (BODY, COMET)
 
 
 @dataclass
