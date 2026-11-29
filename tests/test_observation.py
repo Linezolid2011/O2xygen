@@ -36,7 +36,7 @@ def test_longitude_canonicalization_and_invalid_star_point():
     s = System("bad")
     s.add(Body("S", STAR, mass_kg=M_SUN, radius_m=R_SUN))
     s.observation_points = [{"name":"bad","body":"S","latitude_deg":0,"longitude_deg":0}]
-    with pytest.raises(ValueError, match="only on non-stellar"):
+    with pytest.raises(ValueError, match="only on ordinary non-stellar"):
         system_to_dict(s)
 
 

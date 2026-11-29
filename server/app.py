@@ -680,6 +680,8 @@ def api_body_edit(body):
         raise HttpError(400, "自转轴必须为三个有限且非零的数值")
     axis = axis / np.linalg.norm(axis)
     atmosphere = body.get("atmosphere", b.extra.get("atmosphere"))
+    if b.kind == COMET and atmosphere is not None:
+        raise HttpError(400, "彗星不能配置大气")
     try:
         atmosphere = normalize_atmosphere(atmosphere)
     except ValueError as e:
@@ -738,6 +740,8 @@ def api_body_preview(body):
     b = SYSTEM.bodies.get(name)
     if b is None or b.kind not in (BODY, COMET):
         raise HttpError(404, "no non-stellar body for preview")
+    if b.kind == COMET and body.get("atmosphere") is not None:
+        raise HttpError(400, "彗星不能配置大气")
     try:
         atmosphere = normalize_atmosphere(body.get("atmosphere"))
         tau = SphericalAtmosphere(b.radius_m, atmosphere).vertical_optical_depth().tolist() \
@@ -885,6 +889,8 @@ def _body_draft(data: dict):
             raise HttpError(400, "自转周期不得为负，自转轴必须为三个有限且非零的数值")
         axis = axis / np.linalg.norm(axis)
         atmosphere = data.get("atmosphere")
+        if kind == COMET and atmosphere is not None:
+            raise HttpError(400, "彗星不能配置大气")
         try:
             atmosphere = normalize_atmosphere(atmosphere)
         except ValueError as e:
@@ -1459,8 +1465,8 @@ _ATMOSPHERE_LOCK = threading.Lock()
 
 def _atmosphere_input(body_name):
     b = SYSTEM.bodies.get(body_name)
-    if b is None or b.kind not in (BODY, COMET):
-        raise HttpError(404, f"no non-stellar body '{body_name}'")
+    if b is None or b.kind != BODY:
+        raise HttpError(404, f"no ordinary non-stellar body '{body_name}'")
     atm = b.extra.get("atmosphere")
     if atm is None:
         raise HttpError(404, f"body '{body_name}' has no atmosphere")

@@ -119,3 +119,60 @@ def test_live_observation_contains_authoritative_comet_tail_state(comet_app):
         assert np.all(np.isfinite(comet["comet"][tail]["curve_m"]))
     plain = next(b for b in data["bodies"] if b["kind"] == BODY)
     assert "comet" not in plain
+
+
+def test_comet_atmosphere_is_rejected_by_apis_and_world_schema(comet_app):
+    from o2xygen.atmosphere import default_atmosphere
+    app = comet_app
+    atmosphere = default_atmosphere()
+    current = app.WS.state_at(None)["bodies"]["C"]["m"]
+    with pytest.raises(app.HttpError) as error:
+        app.api_body_edit({
+            "name": "C", "mass_kg": current, "albedo": 0.04,
+            "color_rgb": [0.7, 0.8, 0.9], "spin_period_h": 0.0,
+            "spin_phase_deg": 0.0, "spin_axis": [0, 0, 1],
+            "atmosphere": atmosphere})
+    assert error.value.status == 400
+    with pytest.raises(app.HttpError) as error:
+        app.api_body_preview({"name": "C", "atmosphere": atmosphere})
+    assert error.value.status == 400
+    with pytest.raises(app.HttpError):
+        app._atmosphere_input("C")
+    with pytest.raises(app.HttpError) as error:
+        app.api_add_body_preview({
+            "name": "bad-atm", "kind": "comet", "placement": "direct",
+            "mass_value": 1e12, "mass_unit": "kg", "radius_value": 1.0,
+            "radius_unit": "km", "albedo": 0.04, "spin_period_h": 8.0,
+            "spin_phase_deg": 0.0, "spin_axis": [0, 0, 1],
+            "x_au": 2.0, "y_au": 0.0, "z_au": 0.0, "speed_km_s": 20.0,
+            "speed_azimuth_deg": 90.0, "speed_elevation_deg": 0.0,
+            "atmosphere": atmosphere})
+    assert error.value.status == 400
+
+    system = isolated_world()
+    system.bodies["C"].extra["atmosphere"] = atmosphere
+    with pytest.raises(ValueError, match="cannot have"):
+        world_mod.system_to_dict(system)
+    raw = world_mod.system_to_dict(isolated_world())
+    next(b for b in raw["bodies"] if b["kind"] == COMET)["extra"] = {
+        "atmosphere": atmosphere}
+    with pytest.raises(ValueError, match="cannot have"):
+        world_mod.dict_to_system(raw)
+
+
+def test_comet_cannot_host_observation_points(comet_app):
+    app = comet_app
+    point = {"name": "bad", "body": "C", "latitude_deg": 0.0,
+             "longitude_deg": 0.0, "confirm": True}
+    with pytest.raises(app.HttpError) as error:
+        app.api_save_observation(point)
+    assert error.value.status == 400
+    system = isolated_world()
+    system.observation_points.append(dict(point))
+    with pytest.raises(ValueError, match="not comets"):
+        world_mod.system_to_dict(system)
+    raw = world_mod.system_to_dict(isolated_world())
+    raw["observations"].append({k: point[k] for k in
+                                ("name", "body", "latitude_deg", "longitude_deg")})
+    with pytest.raises(ValueError, match="not comets"):
+        world_mod.dict_to_system(raw)

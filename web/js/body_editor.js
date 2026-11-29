@@ -54,7 +54,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
         <label>轴 Y<input id="ns-axis-y" type="number" step="any"></label></div>
         <label class="field">轴 Z<input id="ns-axis-z" type="number" step="any"></label>
       </section>
-      <section class="editor-card"><div class="sec-title">大气 · 球对称指数剖面</div>
+      <section class="editor-card" id="ns-atmosphere-card"><div class="sec-title">大气 · 球对称指数剖面</div>
         <label class="row-flex"><input type="checkbox" id="ns-has-atm"> 配置并保存大气</label>
         <div class="form-grid" id="ns-basic"></div>
         <label class="field">参考表面类型<select id="ns-surface-model"><option value="solid">固体表面</option><option value="cloud_deck">气体巨行星参考云面</option></select></label>
@@ -143,6 +143,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     } else {
       out.mass_earth=mass;
     }
+    if(currentKind === "comet"){out.atmosphere=null;return out;}
     if(!$("ns-has-atm").checked){out.atmosphere=null;return out;}
     const a={model:"spherical_exponential",surface_model:$("ns-surface-model").value,composition:{}};
     for(const [key,,scale=1] of FIELDS){const v=Number($("ns-basic").querySelector(`[data-atm="${key}"]`).value)/scale;if(!Number.isFinite(v))throw Error("大气参数必须为有限数值");a[key]=v;}
@@ -166,7 +167,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     const serial=++loadSerial;
     name=bodyName;currentKind=null;loaded=false;root.hidden=false;
     $("ns-title").textContent=bodyName;
-    $("ns-mass").value="";$("ns-comet-card").hidden=true;
+    $("ns-mass").value="";$("ns-comet-card").hidden=true;$("ns-atmosphere-card").hidden=true;
     $("ns-status").textContent="正在读取天体参数…";
     setAtmosphere(null);syncActions();
     try {
@@ -176,6 +177,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
       $("ns-title").textContent=b.name;
       $("ns-mass-label").textContent=currentKind === "comet" ? "当前质量 (kg)" : "质量 (M⊕)";
       $("ns-comet-card").hidden=currentKind !== "comet";
+      $("ns-atmosphere-card").hidden=currentKind === "comet";
       $("ns-mass").value=currentKind === "comet" ? b.mass_kg : b.mass_kg/5.9722e24;
       $("ns-albedo").value=b.albedo;
       if(currentKind === "comet") {

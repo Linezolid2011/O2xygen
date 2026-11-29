@@ -887,17 +887,14 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
 
   function populateBodies(preferred) {
     bodySelect.replaceChildren();
-    const bodies = system.bodies.filter((body) => body.kind !== "star");
+    const bodies = system.bodies.filter((body) => body.kind === "body");
     for (const body of bodies) {
       const option = node("option", "", `${body.name} · ${kindLabel(body.kind)}`);
       option.value = body.name;
       bodySelect.append(option);
     }
-    if (preferred && !bodies.some((body) => body.name === preferred)) {
-      const option = node("option", "", `${preferred} · 当前所属天体`);
-      option.value = preferred;
-      bodySelect.append(option);
-    }
+    // Never reinsert a filtered host (star/comet/unknown) as a legacy option;
+    // valid ordinary bodies are already present above and the server revalidates.
     if (!bodySelect.options.length) {
       const option = node("option", "", "暂无可用天体");
       option.value = "";

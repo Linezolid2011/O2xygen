@@ -118,6 +118,8 @@ def system_to_dict(system: System) -> dict:
             else:
                 from .atmosphere import normalize_atmosphere
                 extra = dict(extra)
+                if b.kind == COMET and extra.get("atmosphere") is not None:
+                    raise ValueError("comets cannot have atmospheres")
                 if extra.get("atmosphere") is None:
                     extra.pop("atmosphere", None)
                 else:
@@ -184,6 +186,8 @@ def dict_to_system(d: dict) -> System:
             mass_kg = float(bd["mass_kg"])
             radius_m = float(bd.get("radius_m", 0.0))
             luminosity_w = 0.0
+            if kind == COMET and extra.get("atmosphere") is not None:
+                raise ValueError(f"comet {bd['name']!r} cannot have an atmosphere")
             if extra.get("atmosphere") is None:
                 extra.pop("atmosphere", None)
             else:
