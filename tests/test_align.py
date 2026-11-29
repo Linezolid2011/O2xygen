@@ -1,4 +1,4 @@
-"""ADR-0031: confirmed pure-translation barycenter alignment."""
+"""ADR-0031/0045: confirmed barycenter translation + Galilean alignment."""
 import sys
 from pathlib import Path
 
@@ -38,7 +38,7 @@ def _state(nb):
             np.array([p.vxyz for p in ps]))
 
 
-def test_alignment_is_pure_translation_including_wind_coordinates():
+def test_alignment_centers_position_and_velocity_including_wind_frame():
     nb = NBodySimulation(_offset_world())
     nb.update_masses({"A": 1.25 * M_SUN, "B": 0.82 * M_SUN})
     nb.integrate_to(5.0 * DAY, record_checkpoints=False)
@@ -47,19 +47,31 @@ def test_alignment_is_pure_translation_including_wind_coordinates():
     wind0 = nb.wind.at(t0)
     bcm0 = (m0[:, None] * r0).sum(axis=0) / m0.sum()
     p_body0 = (m0[:, None] * v0).sum(axis=0)
+    vcm0 = p_body0 / m0.sum()
     spins0 = {n: (b.spin_axis.copy(), b.spin_rate_rad_s, b.spin_phase_rad,
                   b.extra.copy())
               for n, b in nb.system.bodies.items()}
 
-    shift, before, after = nb.align_barycenter_to_origin()
+    (shift, before, after, boost,
+     velocity_before, velocity_after) = nb.align_barycenter_to_origin()
     m1, r1, v1 = _state(nb)
     np.testing.assert_allclose(shift, -bcm0, rtol=0, atol=1e-3)
     np.testing.assert_allclose(before, bcm0, rtol=0, atol=1e-3)
     np.testing.assert_allclose(after, np.zeros(3), rtol=0, atol=1e-3)
+    np.testing.assert_allclose(boost, -vcm0, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(velocity_before, vcm0, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(velocity_after, np.zeros(3), rtol=0, atol=1e-12)
     np.testing.assert_array_equal(m1, m0)
-    np.testing.assert_array_equal(v1, v0)       # no Galilean boost
+    np.testing.assert_allclose(v1, v0 - vcm0, rtol=0, atol=1e-12)
     np.testing.assert_allclose(r1, r0 + shift, rtol=0, atol=1e-3)
-    np.testing.assert_array_equal((m1[:, None] * v1).sum(axis=0), p_body0)
+    np.testing.assert_allclose((m1[:, None] * v1).sum(axis=0),
+                               np.zeros(3), rtol=0, atol=1e18)
+    # Both relative positions and relative velocities are exactly preserved
+    # to floating-point subtraction tolerance by the uniform transform.
+    np.testing.assert_allclose(r1[1] - r1[0], r0[1] - r0[0],
+                               rtol=0, atol=1e-3)
+    np.testing.assert_allclose(v1[1] - v1[0], v0[1] - v0[0],
+                               rtol=0, atol=1e-12)
     assert nb.t_s == t0
     for n, (axis, rate, phase, extra) in spins0.items():
         b = nb.system.bodies[n]
@@ -70,8 +82,8 @@ def test_alignment_is_pure_translation_including_wind_coordinates():
 
     wind1 = nb.wind.at(t0)
     assert wind1.mass_kg == wind0.mass_kg > 0.0  # no ledger reset
-    np.testing.assert_array_equal(wind1.momentum_kg_m_s,
-                                  wind0.momentum_kg_m_s)
+    np.testing.assert_allclose(wind1.momentum_kg_m_s,
+                                  wind0.momentum_kg_m_s - wind0.mass_kg * vcm0, rtol=0, atol=1e18)
     np.testing.assert_allclose(
         wind1.first_moment_kg_m,
         wind0.first_moment_kg_m + wind0.mass_kg * shift,
@@ -79,13 +91,15 @@ def test_alignment_is_pure_translation_including_wind_coordinates():
     np.testing.assert_allclose(
         wind1.angular_momentum_kg_m2_s,
         wind0.angular_momentum_kg_m2_s + np.cross(
-            shift, wind0.momentum_kg_m_s), rtol=0, atol=1e20)
+            shift, wind0.momentum_kg_m_s) + np.cross(
+                vcm0, wind0.first_moment_kg_m + wind0.mass_kg * shift),
+        rtol=0, atol=1e20)
     assert nb._cp_times == [t0]
     np.testing.assert_allclose(nb._cp_snaps[0][3].first_moment_kg_m,
                                wind1.first_moment_kg_m, rtol=0, atol=1e18)
 
 
-def test_confirmed_alignment_saves_only_translated_state(tmp_path, monkeypatch):
+def test_confirmed_alignment_saves_centered_rest_frame(tmp_path, monkeypatch):
     import app
 
     ws = Workspace(_offset_world(), grid_getter=None)
@@ -95,6 +109,7 @@ def test_confirmed_alignment_saves_only_translated_state(tmp_path, monkeypatch):
     ws.system.bodies["B"].mass_kg = 0.82 * M_SUN
     m0, r0, v0 = _state(ws.sim)
     bcm0 = (m0[:, None] * r0).sum(axis=0) / m0.sum()
+    vcm0 = (m0[:, None] * v0).sum(axis=0) / m0.sum()
     wind0 = ws.sim.wind.at(ws.sim.t_s).to_dict()
     monkeypatch.setattr(app, "SYSTEM", ws.system)
     monkeypatch.setattr(app, "WS", ws)
@@ -111,6 +126,12 @@ def test_confirmed_alignment_saves_only_translated_state(tmp_path, monkeypatch):
     assert got["ok"] is True
     np.testing.assert_allclose(got["translation_m"], -bcm0,
                                rtol=0, atol=1e-3)
+    np.testing.assert_allclose(got["velocity_boost_m_s"], -vcm0,
+                               rtol=0, atol=1e-12)
+    np.testing.assert_allclose(got["barycenter_velocity_before_m_s"], vcm0,
+                               rtol=0, atol=1e-12)
+    np.testing.assert_allclose(got["barycenter_velocity_after_m_s"], np.zeros(3),
+                               rtol=0, atol=1e-12)
     saved = world_mod.load_world(app._world_path("对齐"))
     names = list(saved.bodies)
     masses = np.array([saved.bodies[n].mass_kg for n in names])
@@ -120,7 +141,10 @@ def test_confirmed_alignment_saves_only_translated_state(tmp_path, monkeypatch):
         (masses[:, None] * positions).sum(axis=0) / masses.sum(),
         np.zeros(3), rtol=0, atol=1e-3)
     np.testing.assert_allclose(positions, r0 - bcm0, rtol=0, atol=1e-3)
-    np.testing.assert_array_equal(velocities, v0)
+    np.testing.assert_allclose(velocities, v0 - vcm0, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        (masses[:, None] * velocities).sum(axis=0), np.zeros(3),
+        rtol=0, atol=1e18)
     np.testing.assert_array_equal(masses, m0)
     for n in names:
         assert saved.bodies[n].extra["marker"] == f"keep-{n}"
@@ -130,8 +154,9 @@ def test_confirmed_alignment_saves_only_translated_state(tmp_path, monkeypatch):
                                    rtol=0, atol=1e-15)
         assert saved.bodies[n].spin_phase_rad == ws.system.bodies[n].spin_phase_rad
     assert saved.wind.mass_kg == wind0["mass_kg"]
-    np.testing.assert_array_equal(saved.wind.momentum_kg_m_s,
-                                  wind0["momentum_kg_m_s"])
+    np.testing.assert_allclose(saved.wind.momentum_kg_m_s,
+                                  np.asarray(wind0["momentum_kg_m_s"]) - wind0["mass_kg"] * vcm0,
+        rtol=0, atol=1e18)
 
     # Active evolution still rejects the operation after confirmation.
     monkeypatch.setattr(app, "_evolution_active", lambda: True)

@@ -1195,23 +1195,27 @@ def api_world_save(body):
 
 
 def api_world_align(body):
-    """Confirmed edit-mode action: translate the current barycenter to O.
+    """Confirmed edit action: center the bodies and remove barycentric drift.
 
-    This is deliberately NOT reset_conservation_epoch: no velocity boost, no
-    wind reset, no mass/age/spin changes.  Only coordinates and their
-    origin-dependent moments change; the resulting epoch is saved at once.
+    A uniform translation plus Galilean boost preserves every relative state.
+    Unlike ``reset_conservation_epoch`` this retains and transforms the escaped
+    wind ledger; masses, ages and spins are untouched. The new epoch is saved.
     """
     if _evolution_active():
-        raise HttpError(409, "推演进行中,不能对齐世界原点")
+        raise HttpError(409, "推演进行中,不能对齐世界")
     if body.get("confirm") is not True:
         raise HttpError(400, "对齐操作需要明确确认")
     with WS.lock:
-        shift, before, after = WS.sim.align_barycenter_to_origin()
+        (shift, before, after, boost,
+         velocity_before, velocity_after) = WS.sim.align_barycenter_to_origin()
     world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
     return {"ok": True, "world": CURRENT_WORLD,
             "translation_m": [float(x) for x in shift],
             "barycenter_before_m": [float(x) for x in before],
-            "barycenter_after_m": [float(x) for x in after]}
+            "barycenter_after_m": [float(x) for x in after],
+            "velocity_boost_m_s": [float(x) for x in boost],
+            "barycenter_velocity_before_m_s": [float(x) for x in velocity_before],
+            "barycenter_velocity_after_m_s": [float(x) for x in velocity_after]}
 
 
 # ------------------------------------------------------------- astro frame ---

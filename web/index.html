@@ -43,7 +43,7 @@
       <span class="saved-hint" id="grid-status"></span>
       <button class="btn" id="btn-evolve" title="不可逆推演:自动覆盖当前世界存档">⏩ 推演</button>
       <button class="btn" id="btn-align" disabled
-              title="编辑模式：将系统质心平移到世界原点并保存">⌖ 对齐</button>
+              title="编辑模式：质心移到世界原点、系统自行归零并保存">⌖ 对齐</button>
     </div>
   </header>
 
@@ -253,11 +253,11 @@
     <p class="modal-note warn">此操作会覆盖当前世界存档。如需保留原坐标,
     请先使用“另存为”备份。</p>
     <div class="align-operation">
-      <div class="align-op-title">仅整体平移位置</div>
-      <div class="align-op-target">当前系统质心 <span>→</span> 世界原点 (0, 0, 0)</div>
+      <div class="align-op-title">整体平移 + 系统自行归零</div>
+      <div class="align-op-target">质心位置 <span>→</span> 世界原点；质心速度 <span>→</span> (0, 0, 0)</div>
     </div>
-    <p class="modal-note">质量、年龄、相对位置、相对速度、自转轴方向和自转速度
-    均保持不变。不做速度归零,也不清空风账本。</p>
+    <p class="modal-note">对所有天体做同一 Galilean 速度变换，任意两天体的相对位置、
+    相对速度均保持不变。质量、年龄、自转轴方向和自转速度不变，也不清空风账本。</p>
     <p class="modal-note warn">确认后页面将重新载入,未保存的草稿会丢失。</p>
     <div class="modal-foot">
       <span id="align-status" class="err"></span>
