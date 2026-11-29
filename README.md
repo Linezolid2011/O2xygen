@@ -38,7 +38,8 @@ schema v3 另存非恒星大气输入与命名观察点(只含天体名/经纬�
 ## 功能
 
 - **多世界**:`data/worlds/[worldname]/[worldname.oxygen]` 存档,UI 头部
-  下拉切换、另存为,首启自动物化内置白玫瑰;每个世界有独立资源目录。
+  下拉切换、另存为,首启自动物化内置白玫瑰;空白/零字节存档会初始化
+  为空世界并显示空画布,可直接进入编辑模式添加首个天体;每个世界有独立资源目录。
 - **实时积分 + 推演**:rebound IAS15(默认)/ WHFast;推演债额 pacing
   (实测速率与配置值分毫不差)、块级步数预算、外部时钟移动检测、
   温度类查询非破坏化(副本采样,永不拨动活时钟)。
@@ -104,7 +105,7 @@ python -m venv .venv
 `http.server`,标量求根/求极值是 `src/o2xygen/optimize.py` 的手写实现;
 测试用 pytest(仅开发期)、UI 烟测用 playwright(仅开发期)。
 
-测试(161 项,含公开参照标定、风损封闭守恒、表面坐标/大气、外观与迁移回归):
+测试(166 项,含公开参照标定、风损封闭守恒、表面坐标/大气、外观与迁移回归):
 
 ```bash
 .venv/Scripts/python -m pytest
@@ -137,7 +138,7 @@ J1991.25 原始观测历元,生成的 `hipparcos_*.js` 为 J2000;可用
 src/o2xygen/   物理内核(纯 Python,可独立使用;optimize.py 为手写 Brent/黄金分割)
 server/        标准库 HTTP 服务(Workspace = 活积分器 + 恒星演化耦合)
 web/           原生 ES modules 前端(无构建)
-tests/         161 项标定、守恒与交互验收测试
+tests/         166 项标定、守恒与交互验收测试
 docs/          CHANGELOG / ADR 档案(decisions.md)/ 重建笔记(RECON.md)
 shots/         无头 Chrome 截图存档(UI 迭代留痕)
 scripts/       shot.py(截图)/ dbg_scene.py(场景调试)/ repair_world.py(存档修复)

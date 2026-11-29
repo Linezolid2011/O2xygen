@@ -210,4 +210,10 @@ def load_world(path: str | Path) -> System:
     path = Path(path)
     if path.suffix != ".oxygen":
         path = path.with_suffix(".oxygen")
-    return dict_to_system(json.loads(path.read_text(encoding="utf-8")))
+    text = path.read_text(encoding="utf-8-sig")
+    if not text.strip():
+        # A zero-byte/whitespace archive is an intentional empty world, not a
+        # JSON syntax failure. The server materializes it as schema v3 on open.
+        return dict_to_system({"format": FORMAT, "version": VERSION,
+                               "name": path.stem, "bodies": []})
+    return dict_to_system(json.loads(text))

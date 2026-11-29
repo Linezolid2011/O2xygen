@@ -310,6 +310,8 @@ class Workspace:
         """Duck-typed step: NBodySimulation (live) or a raw rebound copy."""
         if hasattr(sim, "integrate_to"):
             sim.integrate_to(t_s, record_checkpoints=record)
+        elif len(sim.particles) == 0:
+            sim.t = float(t_s)       # REBOUND refuses to integrate N=0
         else:
             sim.integrate(t_s, exact_finish_time=1)
 
@@ -409,6 +411,10 @@ class Workspace:
         q_tot = q_b + w.first_moment_kg_m
         l_orbit_tot = l_orbit_b + w.angular_momentum_kg_m2_s
         l_tot = l_orbit_tot + l_spin_b
+        # Empty worlds have no barycenter. null is honest and JSON-safe;
+        # fabricating [0,0,0] or emitting NaN would both be wrong.
+        barycenter_b = q_b / mass_b if mass_b > 0.0 else None
+        barycenter_tot = q_tot / mass_tot if mass_tot > 0.0 else None
         return {
             "bodies": {
                 "mass_kg": mass_b,
@@ -416,7 +422,7 @@ class Workspace:
                 "orbital_angular_momentum_kg_m2_s": vec(l_orbit_b),
                 "spin_angular_momentum_kg_m2_s": vec(l_spin_b),
                 "first_moment_kg_m": vec(q_b),
-                "barycenter_m": vec(q_b / mass_b),
+                "barycenter_m": None if barycenter_b is None else vec(barycenter_b),
             },
             "wind": w.to_dict(),
             "total": {
@@ -426,7 +432,7 @@ class Workspace:
                 "spin_angular_momentum_kg_m2_s": vec(l_spin_b),
                 "angular_momentum_kg_m2_s": vec(l_tot),
                 "first_moment_kg_m": vec(q_tot),
-                "barycenter_m": vec(q_tot / mass_tot),
+                "barycenter_m": None if barycenter_tot is None else vec(barycenter_tot),
             },
         }
 
@@ -453,9 +459,9 @@ class Workspace:
         # non-arbitrary choice. No privileged root body exists.
         elements = {}
         names_order = list(idx.keys())
-        ms = np.array([ps[idx[n]].m for n in names_order])
-        pos_arr = np.array([ps[idx[n]].xyz for n in names_order])
-        vel_arr = np.array([ps[idx[n]].vxyz for n in names_order])
+        ms = np.asarray([ps[idx[n]].m for n in names_order], dtype=float).reshape(-1)
+        pos_arr = np.asarray([ps[idx[n]].xyz for n in names_order], dtype=float).reshape(-1, 3)
+        vel_arr = np.asarray([ps[idx[n]].vxyz for n in names_order], dtype=float).reshape(-1, 3)
         m_tot = float(ms.sum())
         tot_p = (ms[:, None] * pos_arr).sum(axis=0)
         tot_v = (ms[:, None] * vel_arr).sum(axis=0)

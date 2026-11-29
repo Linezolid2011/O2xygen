@@ -129,6 +129,7 @@ async function boot() {
   // branch 2: observation points shown on non-stellar surfaces (schema v3);
   // refreshed whenever (re)entering view/edit after live-mode edits
   scene.setObservations(system.observations);
+  $("#empty-world").hidden = system.bodies.length !== 0;
   let live = null;
   let atmosphereSerial = 0;
   const bodyEditor = initBodyEditor({
@@ -312,7 +313,7 @@ async function boot() {
       if (el) el.disabled = on;
     }
     const align = $("#btn-align");
-    align.disabled = on || appMode !== "edit";
+    align.disabled = on || appMode !== "edit" || system.bodies.length === 0;
     align.classList.toggle("accent", appMode === "edit");
     const add = $("#btn-add-body");
     const canAdd = appMode === "edit" || appMode === "live";
@@ -807,8 +808,12 @@ async function boot() {
   // evolution or extrapolation.
   setInterval(() => { if (appMode === "live") void live.refresh(); }, 3000);
 
-  // initial selection: the moon he had selected in the screenshots
-  await select(system.bodies.some((b) => b.name === "Αύρα") ? "Αύρα" : system.bodies[0].name);
+  // Initial selection is optional: an empty world is a valid workspace.
+  if (system.bodies.length) {
+    await select(system.bodies.some((b) => b.name === "Αύρα") ? "Αύρα" : system.bodies[0].name);
+  } else {
+    deselect();
+  }
 
   // Atomic resource gate (0.4.3): MIST + MIST III + WDCool, every star's
   // first authoritative properties, and the real Hipparcos starfield must
@@ -825,7 +830,7 @@ async function boot() {
       const gridsReady = status.ready && status.wd_ready && status.wdcool_ready;
       const propsReady = system.bodies.every((b) => b.kind !== "star" ||
         scene.snap?.stars?.[b.name]?.properties_ready === true);
-      const skyReady = !!scene.skyPoints;
+      const skyReady = system.bodies.length === 0 || !!scene.skyPoints;
       const pending = [];
       if (!status.ready) pending.push("MIST 演化网格");
       if (!status.wd_ready) pending.push("MIST III 白矮星网格");

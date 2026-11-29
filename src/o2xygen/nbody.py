@@ -262,6 +262,11 @@ class NBodySimulation:
         shared workspace lock (a user-typed span of 1e6 yr at dt=0.17 d is
         billions of steps)."""
         t_s = float(t_s)
+        if not self._order:
+            # REBOUND raises NoParticles for N=0. An empty world has no
+            # physics to integrate, but its authoritative clock still advances.
+            self.sim.t = t_s
+            return
         direction = 1.0 if t_s >= self.sim.t else -1.0
         # integration is now monotone in the requested direction (checkpoint
         # targets are anchored to sim.t, never to the archive - see below),

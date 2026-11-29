@@ -197,15 +197,28 @@ def _load_system(name: str) -> System:
     path = _world_path(name)
     if not path.exists():
         raise HttpError(404, f"no world '{name}'")
-    return world_mod.load_world(path)
+    try:
+        system = world_mod.load_world(path)
+    except ValueError as e:
+        raise HttpError(400, f"世界存档 '{name}' 无效: {e}") from e
+    if not path.read_text(encoding="utf-8-sig").strip():
+        # Opening a blank archive initializes it to a real schema-v3 save.
+        world_mod.save_world(system, path)
+    return system
+
+
+def _initial_world_name() -> str:
+    names = _world_names()
+    return "白玫瑰" if "白玫瑰" in names else names[0]
 
 
 _bootstrap_worlds()
-SYSTEM = _load_system("白玫瑰")
+INITIAL_WORLD = _initial_world_name()
+SYSTEM = _load_system(INITIAL_WORLD)
 WS = Workspace(SYSTEM, grid_getter=_grid_getter,
                wd_grid_getter=lambda: _GRID["wd_grid"],
                cool_grid_getter=lambda: _GRID["cool_grid"])
-CURRENT_WORLD = "白玫瑰"
+CURRENT_WORLD = INITIAL_WORLD
 
 
 def _rebuild(system: System, name: str) -> None:
