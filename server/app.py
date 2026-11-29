@@ -1584,6 +1584,11 @@ class Handler(BaseHTTPRequestHandler):
     def _send_bytes(self, data: bytes, status: int, content_type: str):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        # No-build ES modules and live API responses must never come from
+        # different revisions after a server restart. A cached pre-0.4.3
+        # scene3d.js combined with a pending zero-radius catalog locks Astraia
+        # to the 1e6 m placeholder (world radius ~0.00117x). Always re-fetch.
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if self.command != "HEAD":

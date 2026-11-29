@@ -59,3 +59,26 @@ def test_two_servers_cannot_share_one_live_port():
             second.server_close()
     finally:
         first.server_close()
+
+
+def test_static_modules_and_api_are_never_cached():
+    """A restart must not combine cached old JS with a newly settled world.
+
+    In particular, pre-0.4.3 scene3d.js turns Astraia's zero-radius startup
+    placeholder into a permanent 0.00117x sphere when mixed with a new main.js.
+    """
+    import threading
+    import urllib.request
+    import app
+    server = app.Server(("127.0.0.1", 0), app.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        for path in ("/js/scene3d.js", "/js/main.js", "/api/star/status"):
+            with urllib.request.urlopen(base + path, timeout=10) as response:
+                assert response.headers["Cache-Control"] == "no-store", path
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
