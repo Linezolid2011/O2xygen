@@ -8,7 +8,8 @@ import numpy as np
 
 from o2xygen.constants import G, AU, R_SUN, R_EARTH_MEAN, M_SUN, M_EARTH, L_SUN
 from o2xygen.kepler import Elements, elements_to_state
-from o2xygen.system import System, Body, STAR, BODY
+from o2xygen.system import System, Body, STAR, BODY, COMET
+from o2xygen.comet import normalize_comet_config
 
 
 def _place(sys: System, name: str, kind: str, around: str,
@@ -79,6 +80,22 @@ def build_preset() -> System:
                   "atm": {"gases": [("二氧化碳 CO₂", 91.3), ("氮气 N₂", 8.7)],
                           "tau0": 0.32, "p0_bar": 0.32, "n": 2.0, "S": 0.2,
                           "nabla": 0.0}})
+
+    # Πυρσός: a long-lived inner comet. The original 3.4 AU orbit was both
+    # too productive (~16% of volatiles per orbit) and vulnerable to scattering
+    # by the triple stars. This orbit stays inside Νεφέλη's region; low active
+    # area/scale retain a visible perihelion tail with ~0.13% volatile loss/orbit.
+    comet_mass = 2.0e12
+    _place(sys, "Πυρσός", COMET, "Αστραία",
+           Elements(a_m=1.25 * AU, e=0.20, inc=np.radians(24.0),
+                    raan=np.radians(70.0), argp=np.radians(35.0), m0=0.0),
+           mass_kg=comet_mass, radius_m=1400.0, albedo=0.045,
+           rotation_h=11.0,
+           extra={"color_rgb": [0.68, 0.78, 0.86],
+                  "comet": normalize_comet_config(
+                      {"active_fraction": 0.01, "volatile_fraction": 0.62,
+                       "dust_to_gas": 1.4, "activity_scale": 0.1},
+                      mass_kg=comet_mass)})
     zero_barycentric_velocity(sys)
     return sys
 

@@ -59,7 +59,8 @@ schema v4 新增独立 `comet` 类型及水冰活动/干核库存输入(ADR-0042
   创建器与编辑器提供 kg/km 默认值、活动面积、挥发物比例、尘埃气体比和活动
   强度输入;质量/挥发物修改才重置库存,外观或活动参数编辑不补回干核(ADR-0042)。
   彗星本身禁止大气,也不能作为观察点宿主,应从普通非恒星表面观测(ADR-0043)。
-  白玫瑰内置环绕 Αστραία 的彗星 **Πυρσός**,初始位于近日点并具有双尾活动。
+  白玫瑰内置环绕 Αστραία 的彗星 **Πυρσός**,采用 1.25 AU 内层稳定轨道、
+  初始位于近日点并具有双尾活动;每周期挥发物损失约 0.124%(ADR-0044)。
 - **行星结构**:Zeng+2016 PREM 质量-半径拟合、CMF 推断、Maclaurin 扁率、
   n=1 多方球分层。
 - **自转与潮汐**:存档记录自转轴/角速度/相位;恒定时间滞后平衡潮
@@ -116,7 +117,7 @@ python -m venv .venv
 `http.server`,标量求根/求极值是 `src/o2xygen/optimize.py` 的手写实现;
 测试用 pytest(仅开发期)、UI 烟测用 playwright(仅开发期)。
 
-测试(215 项,含公开参照标定、风损封闭守恒、表面坐标/大气、外观与迁移回归):
+测试(217 项,含公开参照标定、风损封闭守恒、表面坐标/大气、外观与迁移回归):
 
 ```bash
 .venv/Scripts/python -m pytest
@@ -149,7 +150,7 @@ J1991.25 原始观测历元,生成的 `hipparcos_*.js` 为 J2000;可用
 src/o2xygen/   物理内核(纯 Python,可独立使用;optimize.py 为手写 Brent/黄金分割)
 server/        标准库 HTTP 服务(Workspace = 活积分器 + 恒星演化耦合)
 web/           原生 ES modules 前端(无构建)
-tests/         215 项标定、守恒与交互验收测试
+tests/         217 项标定、守恒与交互验收测试
 docs/          CHANGELOG / ADR 档案(decisions.md)/ 重建笔记(RECON.md)
 shots/         无头 Chrome 截图存档(UI 迭代留痕)
 scripts/       shot.py(截图)/ dbg_scene.py(场景调试)/ repair_world.py(存档修复)
