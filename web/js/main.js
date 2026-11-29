@@ -72,6 +72,42 @@ async function boot() {
   let appMode = "view";         // default on every boot; never persisted
   let resourcesReady = false;   // atomic canvas gate: no half-loaded scene
 
+  // Cold-start preflight: do NOT even construct OrbitScene from the initial
+  // catalog. The first /api/system response can contain valid per-star props
+  // beside a still-zero catalog radius while Workspace settlement is in
+  // progress. Settle the server, re-read the catalog, and only then build
+  // sphere geometry. The opaque loading layer is already present in HTML.
+  async function settleStartupCatalog() {
+    const detail = $("#resource-loading-detail");
+    for (;;) {
+      try {
+        const status = await api.starStatus();
+        if (status.ready && status.wd_ready && status.wdcool_ready) {
+          await api.state(null);       // settles every star; never advances time
+          const settled = await api.system();
+          const valid = settled.bodies.every((b) => b.kind !== "star" ||
+            (b.properties_ready === true && b.radius_m > 0 && b.mass_kg > 0));
+          if (valid) {
+            Object.assign(system, settled);
+            return;
+          }
+          detail.textContent = "正在准备：恒星首轮属性";
+        } else {
+          const pending = [];
+          if (!status.ready) pending.push("MIST 演化网格");
+          if (!status.wd_ready) pending.push("MIST III 白矮星网格");
+          if (!status.wdcool_ready) pending.push("WDCool 冷却网格");
+          detail.textContent = `正在准备：${pending.join(" · ")}`;
+        }
+        if (status.error) detail.textContent += `（${status.error}）`;
+      } catch {
+        detail.textContent = "正在等待服务器资源状态…";
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  await settleStartupCatalog();
+
   // Time ONLY moves via 推演 (user spec 2026-11-15): in idle mode the
   // timeline is inert (NaN ticks, dead play button); during evolution the
   // same bar shows the time scale + progress and the play button toggles
