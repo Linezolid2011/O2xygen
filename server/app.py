@@ -1074,18 +1074,24 @@ def api_evolve_start(body):
         raise HttpError(409, "已有推演在进行中")
     duration_days = _body_float(body, "duration_days", required=True)
     speed_days_per_s = _body_float(body, "speed_days_per_s", required=True)
-    if duration_days <= 0 or speed_days_per_s <= 0:
-        raise HttpError(400, "推演时长与速度必须为正")
+    save_enabled = body.get("save_enabled", True)
+    if type(save_enabled) is not bool:
+        raise HttpError(400, "字段 'save_enabled' 必须为布尔值")
+    if duration_days <= 0:
+        raise HttpError(400, "推演时长必须为正")
+    if not (speed_days_per_s > 0 or speed_days_per_s == -1):
+        raise HttpError(400, "推演速度必须为正或全速哨兵 -1")
     job = EvolutionJob(WS, _world_path(CURRENT_WORLD),
-                       duration_days, speed_days_per_s)
+                       duration_days, speed_days_per_s, save_enabled)
     _EVOLUTION["job"] = job
     job.start()
     return job.status()
 
 
 def api_evolve_pause():
-    _job_or_404().pause()
-    return _job_or_404().status()
+    j = _job_or_404()
+    j.pause()
+    return j.status()
 
 
 def api_evolve_resume():
@@ -1095,8 +1101,8 @@ def api_evolve_resume():
 
 def api_evolve_cancel():
     # per spec: only a PAUSED evolution may be cancelled outright; cancelling
-    # ROLLS BACK to the last autosave - the live workspace is rebuilt from
-    # the save file so memory and disk can never diverge
+    # ROLLS BACK to the synchronous pause save - the live workspace is rebuilt
+    # from the save file so memory and disk can never diverge
     j = _job_or_404()
     if j.state != "paused":
         raise HttpError(409, "必须先暂停才能取消推演")
@@ -1112,7 +1118,10 @@ def api_evolve_speed(body):
     j = _job_or_404()
     if j.state != "paused":
         raise HttpError(409, "必须先暂停才能修改推演速度")
-    j.set_speed(_body_float(body, "speed_days_per_s", required=True))
+    speed_days_per_s = _body_float(body, "speed_days_per_s", required=True)
+    if not (speed_days_per_s > 0 or speed_days_per_s == -1):
+        raise HttpError(400, "推演速度必须为正或全速哨兵 -1")
+    j.set_speed(speed_days_per_s)
     return j.status()
 
 

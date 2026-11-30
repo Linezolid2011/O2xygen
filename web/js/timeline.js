@@ -36,6 +36,7 @@ export function initTimeline(callbacks) {
   const slider = document.getElementById("tl-slider");
   const playBtn = document.getElementById("btn-play");
   const speedIn = document.getElementById("speed");
+  const speedUnit = document.getElementById("speed-unit");
   const spanIn = document.getElementById("span");
   const ticksEl = document.getElementById("tl-ticks");
   const clock = document.getElementById("clock");
@@ -62,6 +63,7 @@ export function initTimeline(callbacks) {
     // 非推演模式:两个输入都显示 NaN 且不可改(用户规格 2026-11-15)
     speedIn.value = "NaN";
     speedIn.disabled = true;
+    if (speedUnit) speedUnit.textContent = "天/秒";
     spanIn.value = "NaN";
     spanIn.disabled = true;
     renderTicks(["NaN", "NaN", "NaN", "NaN", "NaN", "NaN"]);
@@ -80,6 +82,8 @@ export function initTimeline(callbacks) {
     spanIn.disabled = true;
     speedIn.value = speed ?? speedIn.value;
     speedIn.disabled = false;
+    speedIn.title = "正数 = 天/秒；-1 = 服务器全速（仅暂停时可改）";
+    if (speedUnit) speedUnit.textContent = Number(speed) === -1 ? "全速" : "天/秒";
     const labels = [];
     for (let i = 0; i <= 5; i++) labels.push(fmtTick((totalDays * i) / 5));
     renderTicks(labels);

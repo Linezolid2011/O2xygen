@@ -68,8 +68,12 @@ async function boot() {
   let scene = null;             // set below; timeline callbacks fire later
   let currentDays = 0;          // latest server sim time (authoritative)
   let evolving = false;
+  let evState = "idle";
+  let mutationOpen = false;
+  let uiReady = false;
+  let bodyBuilder = null;
   let streamLive = false;
-  let appMode = "view";         // default on every boot; never persisted
+  let appMode = "edit";         // unified inspection + editing; never persisted
   let resourcesReady = false;   // atomic canvas gate: no half-loaded scene
 
   // Cold-start preflight: do NOT even construct OrbitScene from the initial
@@ -135,9 +139,12 @@ async function boot() {
   const bodyEditor = initBodyEditor({
     system,
     onDelete: requestBodyDelete,
+    onOpen: () => setMutationOpen(true),
+    onClose: () => setMutationOpen(false),
     onCommitted: (body) => {
       scene.refreshBodyAppearance(body.name);
       catalog.render();
+      void showBody(body.name);
       $("#grid-status").textContent = "✓ 天体参数已保存";
     },
   });
@@ -161,7 +168,7 @@ async function boot() {
   let lastEvolveWatchdog = 0;
   async function pollState() {
     try {
-      if (appMode === "view" && !evolving && performance.now() - lastEvolveWatchdog > 3000) {
+      if (uiReady && !evolving && performance.now() - lastEvolveWatchdog > 3000) {
         lastEvolveWatchdog = performance.now();
         try {
           const st = await api.evolveStatus();
@@ -196,7 +203,7 @@ async function boot() {
     // toggles the selection OFF and recenters the view on the archive origin.
     // Only the catalog does this — canvas picks always (re)select and never
     // deselect (user ruling, branch 2 feature list).
-    if (appMode === "view" && fromUser && source === "catalog" && selected === name) {
+    if (appMode === "edit" && fromUser && source === "catalog" && selected === name) {
       deselect();
       return;
     }
@@ -204,15 +211,8 @@ async function boot() {
     catalog.select(name);
     scene.select(name);
     refreshSky();
-    if (appMode === "edit" &&
-        system.bodies.find((b) => b.name === name)?.kind === "star") {
-      bodyEditor.close();               // only one editor overlay may be visible
-      openStarEditor(name);
-    } else {
-      closeStarEditor();
-      if (appMode === "edit") bodyEditor.open(name);
-    }
-    await showBody(name);
+    await showBody(name);               // selection never opens an editor itself
+    syncControlStates();
   }
 
   /** branch 2: no selection — clear catalog highlight, scene tag and panel,
@@ -222,19 +222,26 @@ async function boot() {
     catalog.clear();
     scene.clearSelection();       // also flies the view to the archive origin
     clearBody();
+    syncControlStates();
   }
 
-  /** Shared edit-mode deletion flow for stellar and non-stellar editors. */
+  /** Shared right-panel deletion flow for stellar and non-stellar bodies. */
   async function requestBodyDelete(name) {
+    if (!name || evolving || mutationOpen) return false;
     const points = (system.observations ?? []).filter((p) => p.body === name);
     const cascade = points.length
       ? `\n将一并删除该天体的 ${points.length} 个命名观察点。` : "";
-    if (!confirm(`确定永久删除天体“${name}”？${cascade}\n\n此操作会立即改写当前世界存档，其余天体的位置与速度保持不变。`)) {
-      return false;
+    setMutationOpen(true);           // native confirm also greys out 推演
+    try {
+      if (!confirm(`确定永久删除天体“${name}”？${cascade}\n\n此操作会立即改写当前世界存档，其余天体的位置与速度保持不变。`)) {
+        return false;
+      }
+      await api.bodyDelete(name);
+      location.reload();            // re-read membership, points and empty state
+      return true;
+    } finally {
+      setMutationOpen(false);         // cancel/error paths restore controls
     }
-    await api.bodyDelete(name);
-    location.reload();            // re-read membership, points and empty state
-    return true;
   }
 
   // Real starfield: server computes observer-centric Hipparcos directions.
@@ -282,7 +289,7 @@ async function boot() {
   // own throttles apply), instead of touching the DOM at pose rate.
   setInterval(() => {
     timeline.setClock(currentDays);
-    onTimeChanged();
+    if (appMode === "edit") onTimeChanged();
   }, 250);
   (function frame() {
     if (!resourcesReady) {
@@ -314,57 +321,88 @@ async function boot() {
   const evErr = $("#evolve-err");
   const evBtn = $("#btn-evolve");
   let evTimer = null;
+  let evTickInFlight = false;
 
   function setEvolveButton(state) {
+    evState = state;
     evBtn.classList.toggle("danger", state === "paused");
     evBtn.textContent = state === "paused" ? "✕ 取消推演" : "⏩ 推演";
-    evBtn.disabled = state === "running" || appMode !== "view";
+    evBtn.disabled = state === "running" || mutationOpen;
   }
 
-  function lockWorldUI(on) {
+  function syncControlStates() {
+    const blocked = evolving || mutationOpen;
     for (const id of ["world-select", "btn-world-save"]) {
       const el = document.getElementById(id);
-      if (el) el.disabled = on;
+      if (el) el.disabled = blocked;
+    }
+    for (const id of ["btn-edit-body", "btn-delete-body"]) {
+      const el = document.getElementById(id);
+      if (el) el.disabled = blocked || !selected || appMode !== "edit";
     }
     const align = $("#btn-align");
-    align.disabled = on || appMode !== "edit" || system.bodies.length === 0;
-    align.classList.toggle("accent", appMode === "edit");
+    align.disabled = blocked || appMode !== "edit" || system.bodies.length === 0;
+    align.classList.toggle("accent", appMode === "edit" && !blocked);
+    $("#btn-astro-frame").disabled = blocked || appMode !== "edit";
     const add = $("#btn-add-body");
     const canAdd = appMode === "edit" || appMode === "live";
-    add.disabled = on || !canAdd;
-    add.classList.toggle("accent", canAdd);
+    add.disabled = blocked || !canAdd;
+    add.classList.toggle("accent", canAdd && !blocked);
+    live?.setEvolutionActive?.(evolving);
+    setEvolveButton(evState);
+  }
+
+  function setMutationOpen(on) {
+    mutationOpen = on;
+    syncControlStates();
+  }
+
+  function closeMutationInterfaces() {
+    evModal.hidden = true;
+    afModal.hidden = true;
+    alignModal.hidden = true;
+    bodyBuilder?.close();
+    bodyEditor.close();
+    closeStarEditor();
+    mutationOpen = false;
   }
 
   evBtn.addEventListener("click", async () => {
-    if (appMode !== "view") return;
+    if (!["edit", "live"].includes(appMode) || mutationOpen) return;
     if (evolving) {
       // only reachable while PAUSED (running state greys the button out)
-      if (!confirm("彻底取消推演?\n\n将回退到上次自动存档(约 0.5 秒内),此后无法恢复。")) return;
+      if (!confirm("彻底取消推演?\n\n将回退到最近实际写入的存档（开始或最近暂停点），此后无法恢复。")) return;
       try { await api.evolveCancel(); }
       catch (e) { alert(e.message); }
       return;
     }
     $("#evolve-world").textContent = system.world ?? system.name;
     evErr.textContent = "";
+    setMutationOpen(true);
     evModal.hidden = false;
   });
-  evCloseBtn.addEventListener("click", () => { evModal.hidden = true; });
+  evCloseBtn.addEventListener("click", () => { evModal.hidden = true; setMutationOpen(false); });
 
   evStartBtn.addEventListener("click", async () => {
     const years = parseFloat(evYears.value), dps = parseFloat(evSpeed.value);
-    if (!(years > 0) || !(dps > 0)) { evErr.textContent = "时长与速度必须为正"; return; }
+    const saveEnabled = $("#evolve-save").checked;
+    if (!(years > 0) || !(dps > 0 || dps === -1)) {
+      evErr.textContent = "时长必须为正；速度须为正数或 -1（全速）"; return;
+    }
     evErr.textContent = "";
     try {
-      const st = await api.evolveStart(years * 365.25, dps);
+      const st = await api.evolveStart(years * 365.25, dps, saveEnabled);
       evModal.hidden = true;                      // 开始推演即退出弹窗
+      setMutationOpen(false);
       beginEvolutionUI(st);
     } catch (e) { evErr.textContent = e.message; }
   });
 
   function beginEvolutionUI(st) {
-    if (appMode !== "view") return;
+    if (!["edit", "live"].includes(appMode)) return;
+    closeMutationInterfaces();
     evolving = true;
-    lockWorldUI(true);
+    syncControlStates();
     timeline.setEvolve(st.end_days - st.start_days, st.speed);
     timeline.setPlaying(st.state === "running");
     setEvolveButton(st.state === "paused" ? "paused" : "running");
@@ -374,32 +412,60 @@ async function boot() {
 
   async function toggleEvolutionPause() {
     let st;
-    try { st = await api.evolveStatus(); } catch { return; }
-    if (st.state === "running") st = await api.evolvePause();
-    else if (st.state === "paused") st = await api.evolveResume();
-    applyEvolutionState(st);
+    try {
+      st = await api.evolveStatus();
+      if (st.state === "running") st = await api.evolvePause();
+      else if (st.state === "paused") st = await api.evolveResume();
+      applyEvolutionState(st);
+    } catch (e) {
+      alert(`暂停/保存操作失败:${e.message};内存状态未回退`);
+    }
   }
 
   function applyEvolutionState(st) {
     timeline.setPlaying(st.state === "running");
     setEvolveButton(st.state === "paused" ? "paused" : "running");
+    if (st.state === "paused") {
+      $("#grid-status").textContent = st.save_enabled
+        ? "Ⅱ 已暂停并写入存档" : "Ⅱ 已暂停（未写入存档）";
+    } else if (st.state === "running") {
+      $("#grid-status").textContent = st.save_enabled === false
+        ? "推演中 · 不写入存档" : "推演中 · 暂停/完成时存档";
+    }
   }
 
   async function tickEvolution() {
-    let st;
-    try { st = await api.evolveStatus(); } catch { return; }
-    timeline.setProgress(st.progress || 0);
-    applyEvolutionState(st);
-    if (["done", "cancelled", "error"].includes(st.state)) {
-      clearInterval(evTimer);
-      evolving = false;
-      timeline.setIdle();            // also resets play button + inputs
-      setEvolveButton("idle");
-      lockWorldUI(false);
-      // the save file was rewritten mid-run: reload so every panel,
-      // catalog entry and star property re-reads the new epoch
-      if (st.state === "done") location.reload();
-      else if (st.state === "error") alert(`推演出错:${st.error || "未知原因"}`);
+    if (evTickInFlight) return;
+    evTickInFlight = true;
+    try {
+      const st = await api.evolveStatus();
+      timeline.setProgress(st.progress || 0);
+      applyEvolutionState(st);
+      if (["done", "cancelled", "error"].includes(st.state)) {
+        clearInterval(evTimer);
+        evolving = false;
+        timeline.setIdle();            // also resets play button + inputs
+        setEvolveButton("idle");
+        syncControlStates();
+        if (st.state === "done") {
+          // Never reload: an unsaved result must stay visible, and a live
+          // sunrise/observation must not be thrown back to another mode.
+          currentDays = st.done_days;
+          $("#grid-status").textContent = st.save_enabled === false
+            ? "✓ 推演完成（未写入存档）" : "✓ 推演完成并已写入存档";
+          await pollState();
+          if (appMode === "edit" && selected) await showBody(selected);
+          if (appMode === "live") await live?.refresh();
+        } else if (st.state === "cancelled") {
+          location.reload();           // server rebuilt from the last real save
+        } else if (st.state === "error") {
+          alert(`推演出错:${st.error || "未知原因"}`);
+        }
+      }
+    } catch {
+      // transient status failures leave the existing evolution state intact
+    } finally {
+      evTickInFlight = false;
     }
   }
 
@@ -433,7 +499,8 @@ async function boot() {
   const afStatus = $("#astro-frame-status");
   let afState = null;
   $("#btn-astro-frame").addEventListener("click", async () => {
-    if (appMode !== "edit") return;
+    if (appMode !== "edit" || evolving || mutationOpen) return;
+    setMutationOpen(true);
     afStatus.textContent = "";
     try {
       const [frame, ev] = await Promise.all([api.astroFrame(), api.evolveStatus()]);
@@ -447,9 +514,9 @@ async function boot() {
       $("#af-distance").value = sp.distance_pc;
       $("#af-epoch").value = afState.epoch_jd_tt;
       afModal.hidden = false;
-    } catch (e) { alert(e.message); }
+    } catch (e) { alert(e.message); setMutationOpen(false); }
   });
-  $("#astro-frame-close").addEventListener("click", () => { afModal.hidden = true; });
+  $("#astro-frame-close").addEventListener("click", () => { afModal.hidden = true; setMutationOpen(false); });
   $("#astro-frame-save").addEventListener("click", async () => {
     if (appMode !== "edit") return;
     try {
@@ -472,55 +539,38 @@ async function boot() {
       system.astro_frame = afState;
       refreshSky();
       afModal.hidden = true;
+      setMutationOpen(false);
     } catch (e) { afStatus.textContent = e.message; }
   });
 
   // ---------------- view / edit mode ----------------
   const modeButtons = [...document.querySelectorAll("#mode-toggle .pill")];
   async function setAppMode(next) {
-    if (!resourcesReady || next === appMode) return;
+    if (!resourcesReady || next === appMode || !["edit", "live"].includes(next)) return;
     modeButtons.forEach((b) => { b.disabled = true; });
     try {
-      // A mode switch ALWAYS cancels an active job, even if it was started
-      // in another tab. Server rule: pause first, then cancel + rollback.
-      const st = await api.evolveStatus();
-      if (st.state === "running") await api.evolvePause();
-      if (st.state === "running" || st.state === "paused") {
-        await api.evolveCancel();
-      }
-      if (!["view", "edit", "live"].includes(next)) return;
-      clearInterval(evTimer);
-      evolving = false;
-      timeline.setIdle();
+      // Modes share the same job: no pause/cancel, no timeline reset.
       if (appMode === "live") {
         atmosphereSerial++;
         live?.exit();
         surface.exit();
       }
+      closeMutationInterfaces();
       appMode = next;
       scene.controls.enabled = next !== "live";
       scene.pickEnabled = next !== "live";
-      document.body.classList.toggle("mode-view", next === "view");
       document.body.classList.toggle("mode-edit", next === "edit");
       document.body.classList.toggle("mode-live", next === "live");
       modeButtons.forEach((b) => b.classList.toggle("active", b.dataset.appMode === next));
       $("#btn-astro-frame").hidden = next !== "edit";
-      afModal.hidden = true;
-      evModal.hidden = true;
-      $("#align-modal").hidden = true;
-      bodyBuilder.close();
-      closeStarEditor();
-      bodyEditor.close();
       setPanelMode(next);
-      setEvolveButton("idle");       // only view mode can evolve
+      setEvolveButton(evState);
       if (next === "live") {
         surface.enter();
         await live?.enter();
         $("#btn-focus").title = "回到观察点天顶 (Home)";
       } else {
         $("#btn-focus").title = "聚焦选中天体";
-        // points may have been added/renamed in live mode: refresh the
-        // surface overlay before the user sees view/edit again
         try {
           const r = await api.observations();
           system.observations = r.points;
@@ -528,7 +578,7 @@ async function boot() {
         } catch { /* keep the boot-time points on a transient failure */ }
         if (selected) await select(selected, false);
       }
-      lockWorldUI(false);            // add point is enabled ONLY in live
+      syncControlStates();
     } catch (e) {
       alert(`切换模式失败:${e.message}`);
     } finally {
@@ -552,8 +602,20 @@ async function boot() {
     starEditor.hidden = true;
     starDraftName = null;
     starEditStatus.textContent = "";
+    setMutationOpen(false);
   }
   $("#star-edit-close").addEventListener("click", closeStarEditor);
+  $("#btn-edit-body").addEventListener("click", () => {
+    if (!selected || appMode !== "edit" || evolving || mutationOpen) return;
+    const body = system.bodies.find((b) => b.name === selected);
+    if (body?.kind === "star") openStarEditor(selected);
+    else if (body) bodyEditor.open(selected);
+  });
+  $("#btn-delete-body").addEventListener("click", async () => {
+    if (!selected || appMode !== "edit" || evolving || mutationOpen) return;
+    try { await requestBodyDelete(selected); }
+    catch (e) { alert(e.message); }
+  });
   function updateWDCoolEditability() {
     const on = $("#sx-use-wdcool").checked;
     const derived = window.__wdcoolInput != null;
@@ -609,6 +671,7 @@ async function boot() {
   async function openStarEditor(name) {
     starDraftName = name;
     starEditor.hidden = false;
+    setMutationOpen(true);
     starEditStatus.textContent = "正在读取恒星数据…";
     starSaveBtn.disabled = true;
     starDeleteBtn.disabled = true;
@@ -650,22 +713,6 @@ async function boot() {
       starEditStatus.textContent = e.message;
     }
   }
-
-  starDeleteBtn.addEventListener("click", async () => {
-    const name = starDraftName;
-    if (!name) return;
-    starDeleteBtn.disabled = true;
-    starSaveBtn.disabled = true;
-    starEditStatus.textContent = "";
-    try {
-      await requestBodyDelete(name);
-    } catch (e) {
-      starEditStatus.textContent = e.message;
-    } finally {
-      starDeleteBtn.disabled = false;
-      starSaveBtn.disabled = false;
-    }
-  });
 
   function draftPayload() {
     const num = (id) => parseFloat(document.getElementById(id).value);
@@ -752,6 +799,7 @@ async function boot() {
       const local = system.bodies.find((b) => b.name === name);
       if (local) Object.assign(local, r.body);
       closeStarEditor();              // only here is the draft committed
+      void showBody(name);
     } catch (e) {
       starEditStatus.textContent = e.message;
       starSaveBtn.disabled = false;
@@ -769,18 +817,22 @@ async function boot() {
     alignConfirm.disabled = on;
     $("#align-cancel").disabled = on;
     $("#align-close").disabled = on;
-    $("#btn-align").disabled = on || appMode !== "edit";
+    syncControlStates();
   }
   $("#btn-align").addEventListener("click", () => {
-    if (appMode !== "edit" || evolving || alignBusy) return;
+    if (appMode !== "edit" || evolving || mutationOpen || alignBusy) return;
     $("#align-world").textContent = system.world ?? system.name;
     alignStatus.textContent = "";
     setAlignBusy(false);
     alignModal.hidden = false;
+    setMutationOpen(true);
   });
   for (const id of ["#align-close", "#align-cancel"]) {
     $(id).addEventListener("click", () => {
-      if (!alignBusy) alignModal.hidden = true;   // no request, no save
+      if (!alignBusy) {
+        alignModal.hidden = true;                 // no request, no save
+        setMutationOpen(false);
+      }
     });
   }
   alignConfirm.addEventListener("click", async () => {
@@ -790,6 +842,7 @@ async function boot() {
     try {
       await api.worldAlign();
       alignModal.hidden = true;
+      setMutationOpen(false);
       location.reload();               // re-read the saved aligned epoch
     } catch (e) {
       alignStatus.textContent = e.message;
@@ -798,13 +851,15 @@ async function boot() {
   });
 
   // ---------------- full-screen body builder (edit mode only) ----------------
-  const bodyBuilder = initBodyBuilder({
+  bodyBuilder = initBodyBuilder({
     system,
     onCommitted: () => location.reload(),
+    onOpen: () => setMutationOpen(true),
+    onClose: () => setMutationOpen(false),
   });
   window.__bodyBuilder = bodyBuilder;   // debug/test hook; preview is read-only
   $("#btn-add-body").addEventListener("click", () => {
-    if (appMode === "edit" && !evolving) bodyBuilder.open();
+    if (appMode === "edit" && !evolving && !mutationOpen) bodyBuilder.open();
   });
 
   async function loadLiveAtmosphere(body, pointName, serial) {
@@ -828,19 +883,32 @@ async function boot() {
   live = initLiveMode({
     system,
     onEdit: (point) => live.openEditor(point),
+    onModalChange: setMutationOpen,
     onSelect: async (pointName, data) => {
       const serial = ++atmosphereSerial;
       surface.setData(data);
       surface.render();
-      if (data.atmosphere) await loadLiveAtmosphere(data.point.body, pointName, serial);
+      // Atmospheric LUT work must not hold observationLoading open: world
+      // time, temperature and sky positions continue during an active job.
+      if (data.atmosphere) void loadLiveAtmosphere(data.point.body, pointName, serial);
     },
   });
   window.__live = live;
-  // The server remains the only physics clock. These are read-only observer
-  // queries while another tab finishes stellar-grid settlement, never local
-  // evolution or extrapolation.
-  setInterval(() => { if (appMode === "live") void live.refresh(); }, 3000);
+  // Live evolution reuses the same authoritative observation query. Attempt
+  // faster refreshes only while a job is active; live.refresh itself rejects
+  // overlap instead of aborting a slower in-flight request every 500 ms.
+  let lastLiveRefresh = 0;
+  setInterval(() => {
+    if (appMode !== "live") return;
+    const now = performance.now();
+    if (!evolving && now - lastLiveRefresh < 3000) return;
+    lastLiveRefresh = now;
+    void live?.refresh();
+  }, 500);
 
+  uiReady = true;
+  $("#btn-astro-frame").hidden = false;
+  syncControlStates();
   // Initial selection is optional: an empty world is a valid workspace.
   if (system.bodies.length) {
     await select(system.bodies.some((b) => b.name === "Αύρα") ? "Αύρα" : system.bodies[0].name);

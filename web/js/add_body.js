@@ -65,7 +65,7 @@ function updateStellarGlow(glow, radius_m, visible, teff_k) {
   glow.scale.set(scale, scale, 1.0);
 }
 
-export function initBodyBuilder({ system, onCommitted }) {
+export function initBodyBuilder({ system, onCommitted, onOpen, onClose }) {
   const root = document.getElementById("body-builder");
   if (!root) throw new Error("缺少 #body-builder 容器");
 
@@ -939,6 +939,7 @@ export function initBodyBuilder({ system, onCommitted }) {
     setBusy(false);
     setStatus("正在准备预览…");
     root.hidden = false;
+    onOpen?.();
     controls.enabled = true;
     resize();
     if (raf == null) raf = requestAnimationFrame(renderFrame);
@@ -952,6 +953,7 @@ export function initBodyBuilder({ system, onCommitted }) {
     opened = false;
     committing = false;
     root.hidden = true;
+    onClose?.();
     controls.enabled = false;
     if (raf != null) cancelAnimationFrame(raf);
     raf = null;

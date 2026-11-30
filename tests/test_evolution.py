@@ -4,9 +4,9 @@ Semantics under test:
   * snapshot_for_save: pos0/vel0 = live state, stellar age0 advanced by
     elapsed sim-years -> a reloaded world reproduces the same physical
     system at its new epoch;
-  * EvolutionJob: integrates the live workspace, autosaves mid-run,
-    finishes with state "done"; a reloaded world at t=0 matches the
-    pre-save live state;
+  * EvolutionJob: integrates the live workspace without periodic writes,
+    saves once on pause or natural completion when enabled, and finishes with
+    state "done"; a reloaded world at t=0 matches the pre-save live state;
   * control rules (user spec): duration fixed at start; pausing always
     allowed; cancel and speed change ONLY while paused.
 """
@@ -97,19 +97,202 @@ def test_job_runs_with_stellar_props_present(tmp_path):
     assert ws.sim.t_s == t0
 
 
-def test_autosave_happens_during_run(tmp_path):
+def test_no_running_writes_and_pause_saves_synchronously(tmp_path, monkeypatch):
     ws = Workspace(build_preset(), grid_getter=None)
-    path = world_mod.save_world(build_preset(), tmp_path / "autosave")
-    mtime0 = path.stat().st_mtime
-    # slow evolution: plenty of wall time, autosave must fire within ~1 s
+    path = world_mod.save_world(build_preset(), tmp_path / "pause-save")
+    mtime0 = path.stat().st_mtime_ns
+    writes = []
+    real_save = world_mod.save_world
+
+    def counted_save(snapshot, destination):
+        writes.append(destination)
+        return real_save(snapshot, destination)
+
+    monkeypatch.setattr(world_mod, "save_world", counted_save)
+    # Stay running beyond the removed 0.5 s autosave cadence.
     job = EvolutionJob(ws, path, duration_days=2000.0, speed_days_per_s=2.0)
     job.start()
-    time.sleep(1.2)
-    assert path.stat().st_mtime > mtime0, "autosave did not fire within ~1 s"
+    time.sleep(0.8)
+    assert job.state == "running"
+    assert writes == [], "running evolution wrote a periodic save"
+    assert path.stat().st_mtime_ns == mtime0
+
     job.pause()
+    assert job.state == "paused"
+    assert job.status()["save_enabled"] is True
+    assert len(writes) == 1, "pause() returned before its save completed"
+    paused_t = ws.sim.t_s
+    time.sleep(0.15)
+    assert ws.sim.t_s == paused_t, "integrator advanced while paused"
+    reloaded = world_mod.load_world(path)
+    for name, (pos, _vel) in ws.sim.live_state().items():
+        assert np.allclose(reloaded.bodies[name].pos0, pos,
+                           rtol=0, atol=1e-3), name
+
+    job.pause()  # repeated pause is not another save transition
+    assert len(writes) == 1
     job.cancel()
     assert job.wait(timeout=30)
     assert job.state == "cancelled"
+    assert len(writes) == 1, "cancel wrote a save"
+
+
+def test_no_save_pause_and_cancel_never_write(tmp_path, monkeypatch):
+    ws = Workspace(build_preset(), grid_getter=None)
+    path = world_mod.save_world(build_preset(), tmp_path / "no-save-pause")
+    mtime0 = path.stat().st_mtime_ns
+    writes = []
+    monkeypatch.setattr(world_mod, "save_world",
+                        lambda *args: writes.append(args))
+    job = EvolutionJob(ws, path, duration_days=2000.0,
+                       speed_days_per_s=2.0, save_enabled=False)
+    job.start()
+    time.sleep(0.8)
+    job.pause()
+    assert job.state == "paused"
+    assert job.status()["save_enabled"] is False
+    paused_t = ws.sim.t_s
+    time.sleep(0.15)
+    assert ws.sim.t_s == paused_t
+    job.cancel()
+    assert job.wait(timeout=30)
+    assert writes == []
+    assert path.stat().st_mtime_ns == mtime0
+
+
+def test_no_save_natural_completion_never_writes(tmp_path, monkeypatch):
+    ws = Workspace(build_preset(), grid_getter=None)
+    path = world_mod.save_world(build_preset(), tmp_path / "no-save-done")
+    mtime0 = path.stat().st_mtime_ns
+    writes = []
+    monkeypatch.setattr(world_mod, "save_world",
+                        lambda *args: writes.append(args))
+    job = EvolutionJob(ws, path, duration_days=60.0,
+                       speed_days_per_s=1e6, save_enabled=False)
+    job.start()
+    assert job.wait(timeout=60)
+    assert job.state == "done", job.error
+    assert writes == []
+    assert path.stat().st_mtime_ns == mtime0
+
+
+def test_pause_save_failure_is_error_not_false_saved_pause(tmp_path, monkeypatch):
+    ws = Workspace(build_preset(), grid_getter=None)
+    path = world_mod.save_world(build_preset(), tmp_path / "pause-failure")
+    mtime0 = path.stat().st_mtime_ns
+
+    def fail_save(*_args):
+        raise OSError("simulated disk-full")
+
+    monkeypatch.setattr(world_mod, "save_world", fail_save)
+    job = EvolutionJob(ws, path, duration_days=2000.0, speed_days_per_s=2.0)
+    job.start()
+    time.sleep(0.1)
+    with pytest.raises(OSError, match="disk-full"):
+        job.pause()
+    assert job.state == "error"
+    assert "pause save failed" in job.error
+    assert job.wait(timeout=30)
+    assert path.stat().st_mtime_ns == mtime0
+    job.cancel()  # error is not a cancellable paused state
+    assert job.state == "error"
+
+
+def test_full_speed_sentinel_completes_and_saves_once(tmp_path, monkeypatch):
+    ws = Workspace(build_preset(), grid_getter=None)
+    path = world_mod.save_world(build_preset(), tmp_path / "full-speed")
+    writes = []
+    real_save = world_mod.save_world
+
+    def counted_save(snapshot, destination):
+        writes.append(destination)
+        return real_save(snapshot, destination)
+
+    monkeypatch.setattr(world_mod, "save_world", counted_save)
+    job = EvolutionJob(ws, path, duration_days=60.0, speed_days_per_s=-1)
+    job.start()
+    assert job.wait(timeout=60)
+    assert job.state == "done", job.error
+    assert job.status()["speed"] == -1
+    assert job.progress == pytest.approx(1.0)
+    assert len(writes) == 1
+
+
+def test_evolution_api_save_flag_and_speed_validation(tmp_path, monkeypatch):
+    import app
+
+    created = []
+
+    class FakeJob:
+        def __init__(self, ws, world_path, duration_days, speed_days_per_s,
+                     save_enabled=True):
+            self.world_path = world_path
+            self.duration_days = duration_days
+            self.speed = float(speed_days_per_s)
+            self.save_enabled = save_enabled
+            self.state = "running"
+            created.append(self)
+
+        @property
+        def active(self):
+            return self.state in ("running", "paused")
+
+        def start(self):
+            pass
+
+        def set_speed(self, speed_days_per_s):
+            self.speed = float(speed_days_per_s)
+
+        def status(self):
+            return {"state": self.state, "speed": self.speed,
+                    "save_enabled": self.save_enabled,
+                    "world": self.world_path.stem}
+
+    monkeypatch.setattr(app, "EvolutionJob", FakeJob)
+    monkeypatch.setattr(app, "_evolution_active", lambda: False)
+    monkeypatch.setattr(app, "WORLDS_DIR", tmp_path)
+    monkeypatch.setitem(app._EVOLUTION, "job", None)
+
+    for invalid in (1, 0, "true", None, [], {}):
+        with pytest.raises(app.HttpError) as exc:
+            app.api_evolve_start({"duration_days": 1.0,
+                                  "speed_days_per_s": 1.0,
+                                  "save_enabled": invalid})
+        assert exc.value.status == 400
+    assert created == []
+
+    for invalid in (0, -2, -0.5, float("nan")):
+        with pytest.raises(app.HttpError) as exc:
+            app.api_evolve_start({"duration_days": 1.0,
+                                  "speed_days_per_s": invalid})
+        assert exc.value.status == 400
+    assert created == []
+
+    default = app.api_evolve_start({"duration_days": 1.0,
+                                    "speed_days_per_s": 1.0})
+    assert default["save_enabled"] is True
+    disabled = app.api_evolve_start({"duration_days": 1.0,
+                                     "speed_days_per_s": -1,
+                                     "save_enabled": False})
+    assert disabled["save_enabled"] is False
+    assert disabled["speed"] == -1
+
+    paused = created[-1]
+    paused.state = "paused"
+    for invalid in (0, -2, -0.5, float("nan")):
+        with pytest.raises(app.HttpError) as exc:
+            app.api_evolve_speed({"speed_days_per_s": invalid})
+        assert exc.value.status == 400
+    assert app.api_evolve_speed({"speed_days_per_s": -1})["speed"] == -1
+    assert app.api_evolve_speed({"speed_days_per_s": 2.5})["speed"] == 2.5
+
+
+def test_evolution_job_save_flag_requires_actual_bool(tmp_path):
+    ws = Workspace(build_preset(), grid_getter=None)
+    path = tmp_path / "strict-bool.oxygen"
+    with pytest.raises(TypeError):
+        EvolutionJob(ws, path, duration_days=1.0,
+                     speed_days_per_s=1.0, save_enabled=1)
 
 
 def test_flux_series_forward_is_non_destructive():

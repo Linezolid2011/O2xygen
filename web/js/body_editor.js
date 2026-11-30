@@ -16,7 +16,7 @@ const SPECTRA = [
   ["ground_albedo","参考表面 Lambertian 反照率",1],
 ];
 
-export function initBodyEditor({system,onCommitted,onDelete}) {
+export function initBodyEditor({system,onCommitted,onDelete,onOpen,onClose}) {
   const root=document.createElement("section");
   root.id="nonstar-editor";root.className="editor-overlay";root.hidden=true;
   root.innerHTML=`
@@ -80,7 +80,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
       <p class="note">预计算缓存按大气输入摘要生成。高阶散射采用 Monte Carlo 路径积分并对相对方位平均；非光谱级气候求解器。</p>
       <button class="btn ghost" id="ns-preview">验证并预览</button>
     </section></aside></div>
-    <div class="modal-foot editor-foot"><button class="btn danger" id="ns-delete">删除天体</button>
+    <div class="modal-foot editor-foot"><button class="btn danger" id="ns-delete" hidden>删除天体</button>
       <span id="ns-status" class="err"></span>
       <button class="btn accent" id="ns-save">保存并退出</button></div>`;
   document.getElementById("viewport-wrap").append(root);
@@ -182,6 +182,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
     if(busy)return;
     const serial=++loadSerial;
     name=bodyName;currentKind=null;loaded=false;root.hidden=false;
+    onOpen?.();
     $("ns-title").textContent=bodyName;
     $("ns-mass").value="";$("ns-comet-card").hidden=true;$("ns-atmosphere-card").hidden=true;
     $("ns-status").textContent="正在读取天体参数…";
@@ -222,7 +223,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
       if(serial===loadSerial)syncActions();
     }
   }
-  function close(){if(!busy){loadSerial++;loaded=false;currentKind=null;root.hidden=true;name=null;syncActions();}}
+  function close(){if(!busy){loadSerial++;loaded=false;currentKind=null;root.hidden=true;name=null;syncActions();onClose?.();}}
   $("ns-close").addEventListener("click",close);
   $("ns-has-atm").addEventListener("change",async()=>{
     const serial=loadSerial;
@@ -258,6 +259,7 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
       const local=system.bodies.find(b=>b.name===savedName);
       if(local)Object.assign(local,r.body);
       loadSerial++;loaded=false;currentKind=null;root.hidden=true;name=null;
+      onClose?.();
       onCommitted?.(r.body);
     }
     catch(e){$("ns-status").textContent=e.message;}

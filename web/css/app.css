@@ -85,8 +85,7 @@ body {
 /* ---------------- main layout ---------------- */
 #main { flex: 1; display: flex; min-height: 0; }
 
-/* sidebar / edit mode: catalog remains, right inspection panel is hidden */
-.mode-edit #panel { display: none; }
+/* Unified edit mode keeps both the catalog and inspection/actions panel. */
 #sidebar {
   width: 240px; flex: none; background: var(--bg-panel); border-right: 1px solid var(--border-soft);
   display: flex; flex-direction: column; padding: 12px 10px; gap: 10px;
@@ -198,6 +197,10 @@ body {
   display: flex; flex-direction: column; min-height: 0;
 }
 .panel-head { padding: 14px 16px 10px; display: flex; align-items: center; justify-content: space-between; }
+.body-actions { display: flex; gap: 8px; padding: 0 16px 10px; }
+.body-actions .btn { flex: 1; }
+.body-actions .btn.danger { color: #e87a7a; }
+.btn.danger { border-color: #6b343c; }
 .body-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .body-swatch { width: 14px; height: 14px; border-radius: 50%; flex: none; background: #888; }
 .body-title h2 { font-size: 17px; font-weight: 600; letter-spacing: .5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

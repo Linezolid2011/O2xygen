@@ -112,7 +112,7 @@ function section(title) {
   return sec;
 }
 
-export function initLiveMode({ system, onSelect, onEdit } = {}) {
+export function initLiveMode({ system, onSelect, onEdit, onModalChange } = {}) {
   if (!system || !Array.isArray(system.bodies)) {
     throw new Error("实况模式需要有效的 system.bodies");
   }
@@ -144,6 +144,7 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
   let observationLoading = false;
   let listError = "";
   let deletingName = null;
+  let evolutionActive = false;
 
   let livePanel = null;
   let titleEl = null;
@@ -177,9 +178,9 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
 
   function updateControls() {
     if (refreshButton) refreshButton.disabled = !active || listLoading || observationLoading;
-    if (editButton) editButton.disabled = !active || !selectedPoint || deletingName != null;
+    if (editButton) editButton.disabled = !active || evolutionActive || !selectedPoint || deletingName != null;
     if (deleteButton) {
-      deleteButton.disabled = !active || !selectedPoint || deletingName != null;
+      deleteButton.disabled = !active || evolutionActive || !selectedPoint || deletingName != null;
       deleteButton.textContent = deletingName != null ? "删除中…" : "删除观察点";
     }
   }
@@ -644,7 +645,8 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
   }
 
   function refresh() {
-    if (!active) return Promise.resolve(null);
+    // Timers must not abort and restart a slower in-flight observation forever.
+    if (!active || listLoading || observationLoading) return Promise.resolve(null);
     const serial = ++listSerial;
     listController?.abort();
     const controller = new AbortController();
@@ -722,9 +724,11 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
   }
 
   function deleteSelected() {
-    if (!active || !selectedPoint || deletingName != null) return Promise.resolve(false);
+    if (!active || evolutionActive || !selectedPoint || deletingName != null) return Promise.resolve(false);
     const name = selectedPoint.name;
+    onModalChange?.(true);
     if (!window.confirm(`确定删除观察点“${name}”吗？\n\n此操作会立即保存，无法撤销。`)) {
+      onModalChange?.(false);
       return Promise.resolve(false);
     }
     const serial = ++deleteSerial;
@@ -754,6 +758,7 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
           deletingName = null;
           updateControls();
         }
+        onModalChange?.(false);
       });
   }
 
@@ -906,7 +911,7 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
   }
 
   function openEditor(point = null) {
-    if (!active) return;
+    if (!active || evolutionActive) return;
     ensureEditor();
     editorSerial++;
     editorOriginalName = point?.name ?? null;
@@ -922,6 +927,7 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
     editorStatus.textContent = "";
     setEditorBusy(false);
     editorMask.hidden = false;
+    onModalChange?.(true);
     requestAnimationFrame(() => {
       if (!editorMask.hidden) {
         nameInput.focus();
@@ -935,6 +941,7 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
     editorSerial++;
     editorSaving = false;
     editorMask.hidden = true;
+    onModalChange?.(false);
     editorError.textContent = "";
     editorStatus.textContent = "";
     if (editorReturnFocus?.isConnected && active) editorReturnFocus.focus();
@@ -963,7 +970,7 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
 
   async function saveEditor(event) {
     event.preventDefault();
-    if (!active || editorSaving) return;
+    if (!active || evolutionActive || editorSaving) return;
     editorError.textContent = "";
     editorStatus.textContent = "";
     let payload;
@@ -995,6 +1002,7 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
       });
       if (!active || serial !== editorSerial) return;
       editorMask.hidden = true;
+      onModalChange?.(false);
       editorSaving = false;
       setEditorBusy(false);
       editorReturnFocus = null;
@@ -1117,12 +1125,19 @@ export function initLiveMode({ system, onSelect, onEdit } = {}) {
     catalog.setAttribute("aria-busy", "false");
   }
 
+  function setEvolutionActive(on) {
+    evolutionActive = on;
+    if (on && editorMask && !editorMask.hidden) closeEditor(true);
+    updateControls();
+  }
+
   return {
     enter,
     exit,
     select,
     refresh,
     openEditor,
+    setEvolutionActive,
     get selectedName() { return selectedName; },
     get selectedPoint() { return selectedPoint; },
   };

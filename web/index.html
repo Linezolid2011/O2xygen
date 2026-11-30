@@ -13,7 +13,7 @@
 { "imports": { "three": "/vendor/three.module.js" } }
 </script>
 </head>
-<body class="mode-view">
+<body class="mode-edit">
 <div id="app">
   <!-- ======================= top bar ======================= -->
   <header id="topbar">
@@ -25,9 +25,8 @@
       </div>
       <span class="beta">BETA</span>
     </div>
-    <div id="mode-toggle" class="mode-switch" title="切换模式会取消正在进行的推演">
-      <button class="pill" data-app-mode="edit">编辑模式</button>
-      <button class="pill active" data-app-mode="view">查看模式</button>
+    <div id="mode-toggle" class="mode-switch" title="编辑与实况共享同一推演状态，切换不取消推演">
+      <button class="pill active" data-app-mode="edit">编辑模式</button>
       <button class="pill" data-app-mode="live">实况模式</button>
     </div>
     <div class="crumb">
@@ -163,7 +162,7 @@
           </aside>
         </div>
         <div class="modal-foot editor-foot">
-          <button class="btn danger" id="star-edit-delete">删除天体</button>
+          <button class="btn danger" id="star-edit-delete" hidden>删除天体</button>
           <button class="btn ghost" id="star-edit-preview">预览（不保存）</button>
           <button class="btn accent" id="star-edit-save">保存并退出</button>
           <span id="star-edit-status" class="err"></span>
@@ -178,6 +177,10 @@
           <h2 id="body-name">—</h2>
         </div>
         <span class="kind-chip" id="body-kind">—</span>
+      </div>
+      <div class="body-actions" id="body-actions">
+        <button class="btn ghost btn-sm" id="btn-edit-body" disabled>编辑天体</button>
+        <button class="btn danger btn-sm" id="btn-delete-body" disabled>删除天体</button>
       </div>
       <nav id="panel-tabs">
         <button class="ptab active" data-tab="params">基础参数</button>
@@ -201,8 +204,8 @@
   <footer id="timeline">
     <button class="play-btn" id="btn-play" title="播放/暂停 (空格)">▶</button>
     <input id="speed" class="mini-input" type="text" inputmode="decimal" value="1"
-           title="推演速度 (天/秒;非推演模式显示 NaN)">
-    <span class="unit">天/秒</span>
+           title="推演速度：正数 = 天/秒，-1 = 全速；非推演模式显示 NaN">
+    <span class="unit" id="speed-unit">天/秒</span>
     <div class="tl-track">
       <input type="range" id="tl-slider" min="0" max="3652.5" step="0.1" value="0">
       <div class="tl-ticks" id="tl-ticks"></div>
@@ -225,14 +228,15 @@
       </div>
       <button class="icon-btn" id="evolve-close">✕</button>
     </div>
-    <p class="modal-note warn">推演<b>不可逆</b>:进行中的世界存档会被自动覆盖(约每 0.5 秒写盘)。
-    如需保留旧世界,请先用"另存为"备份。</p>
+    <p class="modal-note warn">勾选存档时,仅在<b>暂停或自然完成</b>时覆盖当前世界;
+    不勾选则只更新内存,不写文件。运行中不再周期写盘。如需保留旧世界,可先"另存为"。</p>
     <div class="form-grid">
       <label>推演时长 (年)<input id="evolve-years" type="number" min="0.001" step="any" value="100"></label>
-      <label>速度 (天/秒)<input id="evolve-speed" type="number" min="0.001" max="1000000" step="any" value="30"></label>
+      <label>速度 (天/秒；-1 = 全速)<input id="evolve-speed" type="number" min="-1" step="any" value="30"></label>
     </div>
-    <p class="modal-note">开始后可用左下角 ▶/❚❚ 暂停或恢复;暂停时左上角"推演"
-    按钮变为红色的"取消推演"。进度显示在底部时间轴上。</p>
+    <label class="row-flex"><input type="checkbox" id="evolve-save" checked> 是否存档（默认勾选）</label>
+    <p class="modal-note">编辑与实况都可推演。开始后可用左下角 ▶/❚❚ 暂停或恢复;
+    暂停时左上角按钮变为红色的"取消推演"。取消会回退到最近实际写入的存档。</p>
     <div class="modal-foot">
       <button class="btn accent" id="evolve-start">开始推演</button>
       <span id="evolve-err" class="err"></span>

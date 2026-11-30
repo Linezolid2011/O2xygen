@@ -14,7 +14,9 @@
 .live-sky-orientation { position: absolute; right: 16px; bottom: 14px;
   color: #d4dbeb; background: rgba(10,14,22,.65); padding: 6px 10px;
   border-radius: 7px; font: 11px var(--mono); }
-.mode-live #nonstar-editor { display: none; }
+.mode-live #nonstar-editor,
+.mode-live #star-editor,
+.mode-live #body-actions { display: none; }
 .mode-live #panel {
   display: flex;
 }
