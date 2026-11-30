@@ -93,13 +93,16 @@ def rv_to_elements(r_vec: np.ndarray, v_vec: np.ndarray, mu: float) -> Osculatin
 
 def update_sim_masses(reb_sim: rebound.Simulation, index: dict[str, int],
                       mass_kg: dict[str, float], wind: WindLedger | None,
-                      record_wind: bool = True) -> None:
+                      record_wind: bool = True,
+                      ejection_velocities_m_s: dict | None = None) -> None:
     """One mass-event implementation for live and restored simulations.
 
     Physical evolution records the removed mass as escaping wind BEFORE
     changing particle masses.  Epoch initialization and manual editing pass
     ``record_wind=False`` because neither is a physical ejection event.
     Positions and velocities are deliberately untouched (adiabatic wind).
+    A directed comet event may supply ejection velocities here, then apply its
+    matching recoil as a separate explicit velocity operator after this call.
     """
     names = list(mass_kg)
     if record_wind:
@@ -112,7 +115,10 @@ def update_sim_masses(reb_sim: rebound.Simulation, index: dict[str, int],
             pos.append(np.array(p.xyz))
             vel.append(np.array(p.vxyz))
             new.append(float(mass_kg[name]))
-        wind.record(float(reb_sim.t), old, pos, vel, new)
+        eject = None if ejection_velocities_m_s is None else [
+            np.asarray(ejection_velocities_m_s[name], dtype=float)
+            for name in names]
+        wind.record(float(reb_sim.t), old, pos, vel, new, eject)
     for name in names:
         reb_sim.particles[index[name]].m = float(mass_kg[name])
     if getattr(reb_sim, "integrator", "") in ("whfast", "whc"):
@@ -337,7 +343,8 @@ class NBodySimulation:
 
     # --------------------------------------------------------- physics hooks
     def update_masses(self, mass_kg: dict[str, float],
-                      record_wind: bool = True) -> None:
+                      record_wind: bool = True,
+                      ejection_velocities_m_s: dict | None = None) -> None:
         """Adiabatic mass change with closed-system wind accounting.
 
         Positions and velocities stay untouched, so a slow M(t) still inflates
@@ -345,7 +352,8 @@ class NBodySimulation:
         mass, momentum and moments are retained in ``self.wind``.
         """
         update_sim_masses(self.sim, self._index, mass_kg, self.wind,
-                          record_wind=record_wind)
+                          record_wind=record_wind,
+                          ejection_velocities_m_s=ejection_velocities_m_s)
 
     def align_barycenter_to_origin(self):
         """Center the REMAINING bodies and remove their barycentric drift.

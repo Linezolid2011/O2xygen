@@ -1426,7 +1426,8 @@ def api_get_observation(query):
             comet_state = tail_activity_state(
                 other, tail_states, SYSTEM.stars(), snap["luminosity_w"],
                 observer_position=obs,
-                current_mass_kg=snap["bodies"][other.name]["m"])
+                current_mass_kg=snap["bodies"][other.name]["m"],
+                spin=snap["spins"][other.name])
         angles = enu_angles(enu)
         result.append({
             "name": other.name, "kind": other.kind,

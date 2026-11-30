@@ -40,6 +40,10 @@ _DEFAULTS = {
     "volatile_fraction": 0.5,
     "dust_to_gas": 1.0,
     "activity_scale": 1.0,
+    # Zero means the legacy isotropic model.  The effective jet is a
+    # momentum-equivalent gas+dust stream through the nucleus barycenter.
+    "jet_anisotropy": 0.0,
+    "jet_speed_m_s": 500.0,
 }
 
 
@@ -70,12 +74,23 @@ def normalize_comet_config(data, mass_kg=None, reset_inventory: bool = False) ->
     out = {}
     for key, default in _DEFAULTS.items():
         out[key] = _finite_float(data.get(key, default), f"comet.{key}")
-    for key in ("active_fraction", "volatile_fraction"):
+    for key in ("active_fraction", "volatile_fraction", "jet_anisotropy"):
         if not 0.0 <= out[key] <= 1.0:
             raise ValueError(f"comet.{key} must be within 0..1")
     for key in ("dust_to_gas", "activity_scale"):
         if out[key] < 0.0:
             raise ValueError(f"comet.{key} must be nonnegative")
+    if out["jet_speed_m_s"] <= 0.0:
+        raise ValueError("comet.jet_speed_m_s must be positive")
+    try:
+        direction = np.asarray(data.get("jet_direction", [0.0, 0.0, 1.0]),
+                               dtype=float).reshape(3)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("comet.jet_direction must contain three finite numbers") from exc
+    norm = float(np.linalg.norm(direction))
+    if not np.all(np.isfinite(direction)) or norm <= 0.0:
+        raise ValueError("comet.jet_direction must be finite and nonzero")
+    out["jet_direction"] = (direction / norm).tolist()
 
     mass = None if mass_kg is None else _finite_float(mass_kg, "mass_kg")
     if mass is not None and mass < 0.0:
@@ -331,8 +346,131 @@ def _visibility(production_kg_s: float) -> float:
                              / _TAIL_REFERENCE_PRODUCTION))
 
 
+def body_vector_to_world(direction, spin: dict) -> np.ndarray:
+    """Rotate a body-fixed vector into world axes using the observation frame.
+
+    At phase zero, local X is world +X projected onto the equatorial plane
+    (fallback +Y at the pole), local Y is axis×X and local Z is the spin axis.
+    Rotation then follows the authoritative spin phase.  This is deliberately
+    the same material convention as observation points, not a renderer-only
+    quaternion or an independently advancing client clock.
+    """
+    try:
+        axis = np.asarray(spin.get("axis"), dtype=float).reshape(3) \
+            if spin.get("axis") is not None else np.asarray(spin["w"], dtype=float).reshape(3)
+        phase = float(spin.get("phase_rad", spin.get("phase", 0.0)))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("spin must provide axis/w and phase") from exc
+    norm = float(np.linalg.norm(axis))
+    if norm <= 0.0 or not np.all(np.isfinite(axis)) or not math.isfinite(phase):
+        raise ValueError("spin axis must be finite and nonzero")
+    axis = axis / norm
+    reference = np.array([1.0, 0.0, 0.0]) - axis * axis[0]
+    if np.linalg.norm(reference) < 1e-12:
+        reference = np.array([0.0, 1.0, 0.0]) - axis * axis[1]
+    reference /= np.linalg.norm(reference)
+    meridian = (reference * math.cos(phase)
+                + np.cross(axis, reference) * math.sin(phase)
+                + axis * float(np.dot(axis, reference)) * (1.0 - math.cos(phase)))
+    prime_vertical = np.cross(axis, meridian)
+    local = np.asarray(direction, dtype=float).reshape(3)
+    return local[0] * meridian + local[1] * prime_vertical + local[2] * axis
+
+
+def effective_jet_state(body, activity: dict, spin: dict,
+                        current_mass_kg: float) -> dict:
+    """Effective directed ejection momentum and recoil acceleration.
+
+    ``jet_anisotropy`` is the fraction of total mass-loss momentum assigned to
+    one effective body-fixed stream; the remainder is isotropic.  The stream
+    passes through the center of mass, so this first stage applies no torque.
+    """
+    cfg = normalize_comet_config(body.extra.get("comet"), current_mass_kg)
+    direction_body = np.asarray(cfg["jet_direction"], dtype=float)
+    spin = dict(spin)
+    if spin.get("axis") is None and np.linalg.norm(spin.get("w", [0, 0, 0])) == 0.0:
+        spin["axis"] = body.spin_axis
+    direction_world = body_vector_to_world(direction_body, spin)
+    momentum_rate = (cfg["jet_anisotropy"] * activity["mass_loss_kg_s"]
+                     * cfg["jet_speed_m_s"] * direction_world)
+    mass = _finite_float(current_mass_kg, "current_mass_kg")
+    recoil = -momentum_rate / mass if mass > 0.0 else np.zeros(3)
+    return {
+        "anisotropy": cfg["jet_anisotropy"],
+        "speed_m_s": cfg["jet_speed_m_s"],
+        "direction_body": direction_body.tolist(),
+        "direction_world": direction_world.tolist(),
+        "relative_momentum_rate_kg_m_s2": momentum_rate.tolist(),
+        "recoil_acceleration_m_s2": recoil.tolist(),
+        "applies_torque": False,
+    }
+
+
+def jet_impulse(body, activity_start: dict, activity_end: dict,
+                spin_start: dict, dt_s: float, actual_loss_kg=None) -> np.ndarray:
+    """Integrate relative jet momentum over one activity interval.
+
+    Production is linear between its endpoints.  Uniform spin is integrated
+    analytically about mid-phase, INCLUDING the covariance of production slope
+    and transverse direction.  Constant-production whole turns cancel, but a
+    rising/falling stream need not.  If the dry inventory truncates mass loss,
+    J is scaled by the same actual/trapezoidal fraction so jet speed cannot be
+    amplified by a tiny remaining inventory.
+    """
+    dt = _finite_float(dt_s, "dt_s")
+    if dt < 0.0:
+        raise ValueError("dt_s must be nonnegative")
+    cfg = normalize_comet_config(body.extra.get("comet"))
+    q0 = float(activity_start["mass_loss_kg_s"])
+    q1 = float(activity_end["mass_loss_kg_s"])
+    mean_rate = 0.5 * (q0 + q1)
+    if dt == 0.0 or mean_rate == 0.0 or cfg["jet_anisotropy"] == 0.0:
+        return np.zeros(3)
+    rate = float(spin_start.get("rate_rad_s", np.linalg.norm(
+        spin_start.get("w", [0.0, 0.0, 0.0]))))
+    phase = float(spin_start.get("phase_rad", spin_start.get("phase", 0.0)))
+    if not math.isfinite(rate) or not math.isfinite(phase):
+        raise ValueError("jet spin rate/phase must be finite")
+    delta = rate * dt
+    middle_spin = dict(spin_start)
+    middle_spin["phase_rad"] = phase + 0.5 * delta
+    middle_spin.pop("phase", None)
+    direction = body_vector_to_world(cfg["jet_direction"], middle_spin)
+    axis = np.asarray(middle_spin.get("axis"), dtype=float) \
+        if middle_spin.get("axis") is not None else np.asarray(
+            middle_spin.get("w"), dtype=float)
+    axis = np.asarray(axis, dtype=float).reshape(3)
+    axis /= np.linalg.norm(axis)
+    parallel = axis * float(np.dot(axis, direction))
+    transverse = direction - parallel
+    prime = np.cross(axis, direction)
+    x = 0.5 * delta
+    average_factor = (1.0 - x*x/6.0 + x**4/120.0
+                      if abs(x) < 1e-3 else math.sin(x) / x)
+    # Integral of the centered linear slope against the rotating transverse
+    # vector: K = 0.5*dt²*(sin(x)-x*cos(x))/x², multiplied by axis×direction.
+    covariance_factor = (x/3.0 - x**3/30.0 + x**5/840.0
+                         if abs(x) < 1e-3 else
+                         0.5 * (math.sin(x) - x * math.cos(x)) / (x*x))
+    slope = (q1 - q0) / dt
+    impulse = cfg["jet_anisotropy"] * cfg["jet_speed_m_s"] * (
+        mean_rate * dt * (parallel + average_factor * transverse)
+        + slope * (dt*dt * covariance_factor) * prime)
+    raw_mass = mean_rate * dt
+    if actual_loss_kg is not None:
+        actual = _finite_float(actual_loss_kg, "actual_loss_kg")
+        if actual < 0.0:
+            raise ValueError("actual_loss_kg must be nonnegative")
+        if raw_mass > 0.0:
+            impulse *= min(1.0, actual / raw_mass)
+    if not np.all(np.isfinite(impulse)):
+        raise ValueError("comet jet impulse must be finite")
+    return impulse
+
+
 def tail_activity_state(body, states: dict, stars, luminosity_w=None,
-                        observer_position=None, current_mass_kg=None) -> dict:
+                        observer_position=None, current_mass_kg=None,
+                        spin=None) -> dict:
     """Return activity plus physical coma/dust/ion-tail rendering inputs.
 
     All vectors are world-frame SI values.  Dust follows the summed radiation
@@ -357,9 +495,12 @@ def tail_activity_state(body, states: dict, stars, luminosity_w=None,
     irradiance = irradiance_from_states(name, states, stars, luminosity_w)
     activity = water_ice_activity(irradiance["total"], body.radius_m,
                                   body.albedo, body.extra.get("comet"), mass)
+    if spin is None:
+        spin = {"axis": body.spin_axis, "phase_rad": body.spin_phase_rad}
+    jet = effective_jet_state(body, activity, spin, mass)
     zero = [0.0, 0.0, 0.0]
     result = {**activity, "irradiance_wm2": irradiance["total"],
-              "model": "water_ice_hk_v1",
+              "model": "water_ice_hk_v1", "jet": jet,
               "coma": {"radius_m": 0.0, "brightness": 0.0},
               "dust_tail": {"direction": zero.copy(), "curve_m": zero.copy(),
                             "length_m": 0.0, "width_m": 0.0, "brightness": 0.0},

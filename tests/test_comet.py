@@ -7,7 +7,10 @@ import pytest
 
 from o2xygen.comet import (
     apply_mass_loss,
+    body_vector_to_world,
+    effective_jet_state,
     irradiance_from_states,
+    jet_impulse,
     normalize_comet_config,
     water_ice_activity,
 )
@@ -33,6 +36,8 @@ def test_defaults_initialize_dry_mass_without_mutating_input():
     assert source == {}
     assert got == {"active_fraction": 0.1, "volatile_fraction": 0.5,
                    "dust_to_gas": 1.0, "activity_scale": 1.0,
+                   "jet_anisotropy": 0.0, "jet_speed_m_s": 500.0,
+                   "jet_direction": [0.0, 0.0, 1.0],
                    "dry_mass_kg": 100.0}
     assert "dry_mass_kg" not in normalize_comet_config(None)
 
@@ -43,6 +48,10 @@ def test_defaults_initialize_dry_mass_without_mutating_input():
     ("dust_to_gas", -0.01), ("activity_scale", -0.01),
     ("active_fraction", math.nan), ("volatile_fraction", math.inf),
     ("dust_to_gas", -math.inf), ("activity_scale", "not-a-number"),
+    ("jet_anisotropy", -0.01), ("jet_anisotropy", 1.01),
+    ("jet_speed_m_s", 0.0), ("jet_speed_m_s", -1.0),
+    ("jet_speed_m_s", math.inf), ("jet_direction", [0.0, 0.0, 0.0]),
+    ("jet_direction", [1.0, math.nan, 0.0]), ("jet_direction", [1.0, 2.0]),
 ])
 def test_invalid_configuration_values_are_rejected(key, value):
     with pytest.raises(ValueError):
@@ -190,3 +199,61 @@ def test_extremely_small_positive_flux_remains_finite_and_nonnegative():
     assert got["active"] is False
     assert all(math.isfinite(got[key]) for key in
                ("equilibrium_temperature_k", "gas_kg_s", "dust_kg_s", "mass_loss_kg_s"))
+
+
+def test_body_fixed_jet_uses_observation_spin_convention():
+    assert np.allclose(body_vector_to_world(
+        [1, 0, 0], {"axis": [0, 0, 1], "phase_rad": np.pi / 2}), [0, 1, 0])
+    assert np.allclose(body_vector_to_world(
+        [0, 0, 1], {"axis": [1, 0, 0], "phase_rad": 0}), [1, 0, 0])
+    # When +X is the pole, +Y is the documented zero-meridian fallback.
+    assert np.allclose(body_vector_to_world(
+        [1, 0, 0], {"axis": [1, 0, 0], "phase_rad": 0}), [0, 1, 0])
+
+
+def _jet_body(**changes):
+    return SimpleNamespace(extra={"comet": _config(mass=1000.0, **changes)})
+
+
+def test_effective_jet_recoil_has_correct_sign_and_zero_legacy_default():
+    activity = {"mass_loss_kg_s": 100.0}
+    spin = {"axis": [0, 0, 1], "phase_rad": 0.0}
+    body = _jet_body(jet_anisotropy=0.25, jet_speed_m_s=500.0,
+                     jet_direction=[1, 0, 0])
+    state = effective_jet_state(body, activity, spin, 1000.0)
+    assert np.allclose(state["relative_momentum_rate_kg_m_s2"],
+                       [12500.0, 0.0, 0.0])
+    assert np.allclose(state["recoil_acceleration_m_s2"],
+                       [-12.5, 0.0, 0.0])
+    assert state["applies_torque"] is False
+    legacy = effective_jet_state(_jet_body(), activity, spin, 1000.0)
+    assert legacy["relative_momentum_rate_kg_m_s2"] == [0.0, 0.0, 0.0]
+    assert legacy["recoil_acceleration_m_s2"] == [0.0, 0.0, 0.0]
+
+
+def test_jet_impulse_integrates_constant_axis_and_full_turn_cancellation():
+    activity = {"mass_loss_kg_s": 100.0}
+    axial = _jet_body(jet_anisotropy=1.0, jet_direction=[0, 0, 1])
+    got = jet_impulse(axial, activity, activity,
+                      {"axis": [0, 0, 1], "rate_rad_s": 100.0,
+                       "phase_rad": 0.0}, 10.0)
+    assert np.allclose(got, [0.0, 0.0, 500_000.0])
+    rotating = _jet_body(jet_anisotropy=1.0, jet_direction=[1, 0, 0])
+    period = 8.0
+    got = jet_impulse(rotating, activity, activity,
+                      {"axis": [0, 0, 1], "rate_rad_s": 2 * np.pi / period,
+                       "phase_rad": 0.0}, period)
+    assert np.allclose(got, np.zeros(3), atol=1e-9)
+    half = jet_impulse(rotating, activity, activity,
+                       {"axis": [0, 0, 1], "rate_rad_s": 2 * np.pi / period,
+                        "phase_rad": 0.0}, period / 2)
+    assert np.allclose(half, [0.0, 200_000.0 * 2 / np.pi, 0.0], rtol=1e-12)
+    # Rising production does NOT commute with rotation averaging.  With unit
+    # speed, q(t)=25t and omega=pi/2 over 4 s, the analytic Y impulse is -200/pi.
+    rising = _jet_body(jet_anisotropy=1.0, jet_speed_m_s=1.0,
+                       jet_direction=[1, 0, 0])
+    varying = jet_impulse(rising, {"mass_loss_kg_s": 0.0},
+                          {"mass_loss_kg_s": 100.0},
+                          {"axis": [0, 0, 1], "rate_rad_s": np.pi / 2,
+                           "phase_rad": 0.0}, 4.0)
+    assert np.allclose(varying, [0.0, -200.0 / np.pi, 0.0], rtol=1e-12)

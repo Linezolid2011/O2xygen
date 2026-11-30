@@ -54,6 +54,9 @@ class Workspace:
             self._settled = self._apply_evolution_at(0.0)
         except Exception:
             pass
+        if self._comet_names():
+            self._attach_checkpoint_spins(self.sim, self.sim.t_s,
+                                          self._spin_map(self.sim.t_s))
 
     # ------------------------------------------------------ internal helpers
     def _star_props_at(self, t_s: float) -> dict[str, dict]:
@@ -111,6 +114,8 @@ class Workspace:
         self._apply_star_props(props)
         self.sim._cp_times = [float(self.sim.t_s)]
         self.sim._cp_snaps = [self.sim._snapshot()]
+        self._attach_checkpoint_spins(self.sim, self.sim.t_s,
+                                      self._spin_map(self.sim.t_s))
         return True
 
     # ---------------------------------------------------------- spin & tides
@@ -243,6 +248,34 @@ class Workspace:
             self._write_live_spins(spins, t_to)
 
     # ------------------------------------------------------ comet activity
+    @staticmethod
+    def _copy_spin_map(spins: dict) -> dict:
+        out = {}
+        for n, sp in spins.items():
+            w = (np.asarray(sp["w"], dtype=float) if "w" in sp else
+                 np.asarray(sp["axis"], dtype=float) * float(sp["rate_rad_s"]))
+            out[n] = {"w": w.copy(),
+                      "phase": float(sp.get("phase", sp.get("phase_rad", 0.0)))}
+        return out
+
+    def _attach_checkpoint_spins(self, sim, t_s: float, spins: dict) -> None:
+        """Store same-epoch w/phase alongside mass/position/velocity/wind."""
+        if not self._comet_names() or sim is not self.sim:
+            return
+        for i in range(len(sim._cp_times) - 1, -1, -1):
+            if np.isclose(sim._cp_times[i], t_s, rtol=1e-12, atol=1e-6):
+                sim._cp_snaps[i] = (*sim._cp_snaps[i][:4],
+                                    self._copy_spin_map(spins))
+                return
+        raise ValueError("cannot attach spins to a missing checkpoint")
+
+    def _spin_map_from_catalog(self, t_s: float) -> dict:
+        """Fallback for a fresh membership/conservation-epoch checkpoint."""
+        return {n: {"w": b.spin_vector(),
+                    "phase": (b.spin_phase_rad + b.spin_rate_rad_s
+                              * (t_s - self._spin_epoch_s)) % (2.0 * np.pi)}
+                for n, b in self.system.bodies.items()}
+
     def _comet_names(self) -> list[str]:
         return [n for n, b in self.system.bodies.items() if b.kind == COMET]
 
@@ -284,8 +317,19 @@ class Workspace:
                 float(ps[idx[name]].m))
         return out
 
+    def _comet_spin_at(self, name: str, spins: dict, epoch_s: float,
+                       t_s: float) -> dict:
+        """Uniform-spin phase inside one tidal operator interval."""
+        b = self.system.bodies[name]
+        sp = spins.get(name, {})
+        w = np.asarray(sp.get("w", b.spin_vector()), dtype=float)
+        rate = float(np.linalg.norm(w))
+        axis = w / rate if rate > 1e-30 else b.spin_axis
+        phase = float(sp.get("phase", b.spin_phase_rad)) + rate * (t_s - epoch_s)
+        return {"axis": axis, "rate_rad_s": rate, "phase_rad": phase}
+
     def _evolve_comets_between(self, sim, t_from: float, t_to: float,
-                               record: bool, wind) -> None:
+                               record: bool, wind, spins=None) -> None:
         """Operator-split comet mass loss with activity-aware substeps.
 
         Stellar evolution may use year-scale cadence stops, but a comet can
@@ -300,6 +344,9 @@ class Workspace:
         if not names or t_to <= t_from:
             self._integrate(sim, t_to, record)
             return
+        spin_epoch_s = t_from
+        if spins is None:
+            spins = self._spin_map(t_from)
         if t_from < 0.0:
             cut = min(0.0, t_to)
             self._integrate(sim, cut, record)
@@ -363,25 +410,61 @@ class Workspace:
             # outer stellar/tidal operators; raw copies never own an archive.
             self._integrate(sim, nxt, False)
             end = self._comet_activity_set(sim, nxt)
-            masses = {}
+            masses, ejections, recoils = {}, {}, {}
             for name in names:
                 i = idx[name]
-                cfg = self.system.bodies[name].extra["comet"]
-                from o2xygen.comet import apply_mass_loss
+                b = self.system.bodies[name]
+                cfg = b.extra["comet"]
+                from o2xygen.comet import apply_mass_loss, jet_impulse
                 rate = 0.5 * (activity[name]["mass_loss_kg_s"]
                               + end[name]["mass_loss_kg_s"])
-                new = apply_mass_loss(float(reb.particles[i].m),
-                                      cfg["dry_mass_kg"], rate, nxt - prev)
-                if new != float(reb.particles[i].m):
-                    masses[name] = new
+                old_mass = float(reb.particles[i].m)
+                new = apply_mass_loss(old_mass, cfg["dry_mass_kg"], rate,
+                                      nxt - prev)
+                if new == old_mass:
+                    continue
+                masses[name] = new
+                old_v = np.asarray(reb.particles[i].vxyz, dtype=float)
+                spin0 = self._comet_spin_at(name, spins, spin_epoch_s, prev)
+                # J is the ejecta's nucleus-relative momentum.  With mean
+                # relative velocity J/dm, exact momentum closure gives
+                # v_new = v_old - J/(M_new); the ledger receives v_old+J/dm.
+                J = jet_impulse(b, activity[name], end[name], spin0,
+                                nxt - prev, actual_loss_kg=old_mass - new)
+                dm = old_mass - new
+                if new > 0.0:
+                    ejections[name] = old_v + J / dm
+                    recoils[name] = old_v - J / new
+                else:
+                    # A zero-mass remnant has no finite rocket acceleration.
+                    # The final annihilation event remains momentum-closed by
+                    # leaving its residual state un-kicked.
+                    ejections[name] = old_v
+                    recoils[name] = old_v
+                if not np.all(np.isfinite(recoils[name])):
+                    raise ValueError(f"comet {name!r} recoil velocity is not finite")
             if masses:
                 if is_live:
-                    sim.update_masses(masses, record_wind=True)
+                    sim.update_masses(masses, record_wind=True,
+                                      ejection_velocities_m_s=ejections)
                 else:
-                    update_sim_masses(sim, idx, masses, wind, record_wind=True)
+                    update_sim_masses(sim, idx, masses, wind, record_wind=True,
+                                      ejection_velocities_m_s=ejections)
+                for name, velocity in recoils.items():
+                    p = reb.particles[idx[name]]
+                    p.vx, p.vy, p.vz = [float(x) for x in velocity]
+                if recoils and getattr(reb, "integrator", "") in ("whfast", "whc"):
+                    try:
+                        reb.ri_whfast.recalculate_coordinates_this_timestep = 1
+                    except Exception:
+                        pass
             if is_live and record and checkpoint is not None and nxt < t_to \
                     and np.isclose(nxt, checkpoint, rtol=1e-12, atol=1e-6):
                 sim.record_checkpoint()
+                boundary_spins = {
+                    n: self._comet_spin_at(n, spins, spin_epoch_s, nxt)
+                    for n in self.system.bodies}
+                self._attach_checkpoint_spins(sim, nxt, boundary_spins)
             prev = nxt
 
     def _evolve_between(self, t_from: float, t_to: float,
@@ -429,7 +512,8 @@ class Workspace:
         prev = t_from
         while True:
             t_stop = float(min(tau, t_to))
-            self._evolve_comets_between(sim, prev, t_stop, record, wind)
+            self._evolve_comets_between(sim, prev, t_stop, record, wind,
+                                        spins=spins)
             props = self._star_props_at(t_stop)
             if props:
                 self._conserve_structural_spin(props, particles, idx,
@@ -451,6 +535,7 @@ class Workspace:
                     # Final boundary snapshots include comet loss, stellar mass
                     # events, structural spin and tides at this SAME epoch.
                     sim.record_checkpoint()
+                    self._attach_checkpoint_spins(sim, t_stop, spins)
             prev = t_stop
             if t_stop >= t_to:
                 break
@@ -487,8 +572,8 @@ class Workspace:
         """(raw rebound sim, spin map, wind ledger) at t_s.
 
         Future queries start from the LIVE snapshot; past queries restore the
-        nearest checkpoint's same-time ledger.  Spin is not archived
-        historically, so a past view still carries current spin metadata.
+        nearest checkpoint's same-time ledger.  Comet checkpoints also carry
+        same-time w/phase so rotating jets never replay with a future spin.
         """
         now = self.sim.t_s
         if t_s >= now:
@@ -509,7 +594,8 @@ class Workspace:
                 "shrink the span or raise dt")
         snap = self.sim._cp_snaps[i]
         sim = self.sim._restore(snap, cp[i])
-        spins = self._spin_map(now)
+        spins = (self._copy_spin_map(snap[4]) if len(snap) > 4
+                 else self._spin_map_from_catalog(cp[i]))
         wind = snap[3].copy()
         if t_s >= cp[i]:
             self._evolve_sim_between(sim, cp[i], t_s, spins=spins, wind=wind)
@@ -681,7 +767,8 @@ class Workspace:
             for n in self._comet_names():
                 comets[n] = tail_activity_state(
                     self.system.bodies[n], tail_states, self.system.stars(),
-                    tail_lum, current_mass_kg=float(ps[idx[n]].m))
+                    tail_lum, current_mass_kg=float(ps[idx[n]].m),
+                    spin=spins[n])
         conservation = self._conservation_dict(
             names_order, ms, pos_arr, vel_arr, spins, props, wind, t_s)
         return {

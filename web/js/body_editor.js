@@ -46,6 +46,18 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
           <label>活动强度修正<input id="ns-activity-scale" type="number" min="0" step="any"></label>
         </div>
         <div class="note">修改质量或挥发物比例会建立新的库存基线；只改活动参数不会补回已耗尽挥发物。</div>
+        <div class="sec-title">有效喷流 · 非引力反冲</div>
+        <div class="form-grid">
+          <label>各向异性比例（0 = 旧模型）<input id="ns-jet-anisotropy" type="number" min="0" max="1" step="any"></label>
+          <label>有效喷流速度 (m/s)<input id="ns-jet-speed" type="number" min="0.000000001" step="any"></label>
+        </div>
+        <div class="bb-label">体固连喷流方向（Z = 自转轴；服务器归一化）</div>
+        <div class="bb-grid bb-grid-3">
+          <label>X<input id="ns-jet-x" type="number" step="any"></label>
+          <label>Y<input id="ns-jet-y" type="number" step="any"></label>
+          <label>Z<input id="ns-jet-z" type="number" step="any"></label>
+        </div>
+        <div class="note">喷流通过质心，只产生反向轨道冲量，不改变自转。旋转横向分量按整周解析平均；逸出物动量与角动量同步入账。</div>
       </section>
       <section class="editor-card"><div class="sec-title">自转（北极 = 自转轴方向）</div>
         <div class="form-grid"><label>周期 (h；0 = 不转)<input id="ns-period" type="number" step="any"></label>
@@ -136,8 +148,12 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
         volatile_fraction:cometNumber("ns-volatile-fraction"),
         dust_to_gas:cometNumber("ns-dust-gas"),
         activity_scale:cometNumber("ns-activity-scale"),
+        jet_anisotropy:cometNumber("ns-jet-anisotropy"),
+        jet_speed_m_s:cometNumber("ns-jet-speed"),
+        jet_direction:["ns-jet-x","ns-jet-y","ns-jet-z"].map(cometNumber),
       };
-      if(Object.values(comet).some(x=>!Number.isFinite(x)))
+      if(Object.values(comet).filter(x=>typeof x==="number").some(x=>!Number.isFinite(x))||
+          comet.jet_direction.some(x=>!Number.isFinite(x)))
         throw Error("彗星活动参数必须是有限数值");
       out.comet=comet;
     } else {
@@ -186,6 +202,11 @@ export function initBodyEditor({system,onCommitted,onDelete}) {
         $("ns-volatile-fraction").value=c.volatile_fraction??0.5;
         $("ns-dust-gas").value=c.dust_to_gas??1.0;
         $("ns-activity-scale").value=c.activity_scale??1.0;
+        $("ns-jet-anisotropy").value=c.jet_anisotropy??0.0;
+        $("ns-jet-speed").value=c.jet_speed_m_s??500.0;
+        (c.jet_direction??[0,0,1]).forEach((value,i)=>{
+          $(["ns-jet-x","ns-jet-y","ns-jet-z"][i]).value=value;
+        });
       }
       (b.extra?.color_rgb??DEFAULT_BODY_RGB).forEach((value,i)=>{
         $(`ns-color-${["r","g","b"][i]}`).value=Number((value*255).toFixed(2));

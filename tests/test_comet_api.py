@@ -90,9 +90,14 @@ def test_activity_safe_edit_does_not_reset_current_inventory(comet_app):
         "spin_phase_deg": 0.0, "spin_axis": [0, 0, 1], "atmosphere": None,
         "comet": {"active_fraction": old["active_fraction"],
                   "volatile_fraction": old["volatile_fraction"],
-                  "dust_to_gas": old["dust_to_gas"], "activity_scale": 2.0}})
+                  "dust_to_gas": old["dust_to_gas"], "activity_scale": 2.0,
+                  "jet_anisotropy": 0.25, "jet_speed_m_s": 600.0,
+                  "jet_direction": [1.0, 0.0, 0.0]}})
     new = result["body"]["extra"]["comet"]
     assert new["activity_scale"] == 2.0
+    assert new["jet_anisotropy"] == 0.25
+    assert new["jet_speed_m_s"] == 600.0
+    assert new["jet_direction"] == [1.0, 0.0, 0.0]
     assert new["dry_mass_kg"] == dry
     assert app.WS.state_at(None)["bodies"]["C"]["m"] == current
     assert app.WS.sim.wind.mass_kg == wind_before
@@ -112,6 +117,8 @@ def test_live_observation_contains_authoritative_comet_tail_state(comet_app):
     assert comet["name"] == "C"
     assert comet["comet"]["active"] is True
     assert comet["comet"]["model"] == "water_ice_hk_v1"
+    assert comet["comet"]["jet"]["anisotropy"] == 0.0
+    assert comet["comet"]["jet"]["recoil_acceleration_m_s2"] == [0.0, 0.0, 0.0]
     assert comet["comet"]["coma"]["radius_m"] > 0.0
     for tail in ("dust_tail", "ion_tail"):
         assert comet["comet"][tail]["length_m"] > 0.0

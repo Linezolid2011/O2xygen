@@ -72,20 +72,25 @@ class WindLedger:
         self.first_moment_kg_m.fill(0.0)
 
     def record(self, t_s: float, masses_kg, positions_m, velocities_m_s,
-               new_masses_kg) -> None:
+               new_masses_kg, ejection_velocities_m_s=None) -> None:
         """Eject the mass removed by one simultaneous stellar update.
 
         Positions and velocities are sampled immediately BEFORE the particle
-        masses change.  Mass increases are not winds and are rejected loudly;
-        initialization and manual editing must use their non-recording path.
+        masses change.  ``ejection_velocities_m_s`` defaults to the parent
+        velocity (isotropic wind); anisotropic comet jets supply their actual
+        world-frame ejection velocity so P/L close with the recoil kick.
+        Mass increases are not winds and are rejected loudly; initialization
+        and manual editing must use their non-recording path.
         """
         old = np.asarray(masses_kg, dtype=float).reshape(-1)
         new = np.asarray(new_masses_kg, dtype=float).reshape(-1)
         pos = np.asarray(positions_m, dtype=float).reshape(-1, 3)
         vel = np.asarray(velocities_m_s, dtype=float).reshape(-1, 3)
-        if not (len(old) == len(new) == len(pos) == len(vel)):
+        eject = vel if ejection_velocities_m_s is None else np.asarray(
+            ejection_velocities_m_s, dtype=float).reshape(-1, 3)
+        if not (len(old) == len(new) == len(pos) == len(vel) == len(eject)):
             raise ValueError("inconsistent wind mass-update arrays")
-        if not all(np.all(np.isfinite(a)) for a in (old, new, pos, vel)):
+        if not all(np.all(np.isfinite(a)) for a in (old, new, pos, vel, eject)):
             raise ValueError("wind mass-update values must be finite")
         delta = new - old
         if np.any(delta > 0.0):
@@ -99,12 +104,12 @@ class WindLedger:
         self.momentum_kg_m_s = advanced.momentum_kg_m_s
         self.angular_momentum_kg_m2_s = advanced.angular_momentum_kg_m2_s
         self.first_moment_kg_m = advanced.first_moment_kg_m
-        for dm, r, v in zip(-delta, pos, vel):
+        for dm, r, u in zip(-delta, pos, eject):
             if dm == 0.0:
                 continue
             self.mass_kg += dm
-            self.momentum_kg_m_s += dm * v
-            self.angular_momentum_kg_m2_s += dm * np.cross(r, v)
+            self.momentum_kg_m_s += dm * u
+            self.angular_momentum_kg_m2_s += dm * np.cross(r, u)
             self.first_moment_kg_m += dm * r
 
     def to_dict(self) -> dict:

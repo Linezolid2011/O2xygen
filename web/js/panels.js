@@ -139,7 +139,10 @@ async function renderParams(b) {
       <div class="kv"><span class="k">产气率</span><span class="v">${comet ? fmt(comet.gas_kg_s, 3) + " kg/s" : "—"}</span></div>
       <div class="kv"><span class="k">尘埃产生率</span><span class="v">${comet ? fmt(comet.dust_kg_s, 3) + " kg/s" : "—"}</span></div>
       <div class="kv"><span class="k">总质量损失率</span><span class="v">${comet ? fmt(comet.mass_loss_kg_s, 3) + " kg/s" : "—"}</span></div>
-      <div class="note">尘尾与离子尾为解析外观模型，不作为额外引力粒子；质量损失由服务端 N-body 状态驱动。</div>
+      ${comet?.jet ? `<div class="kv"><span class="k">有效喷流</span><span class="v">${comet.jet.anisotropy > 0 ? fmt(comet.jet.anisotropy * 100, 2) + "% · " + fmt(comet.jet.speed_m_s, 2) + " m/s" : "各向同性（无反冲）"}</span></div>
+      <div class="kv"><span class="k">喷流世界方向</span><span class="v mono">[${comet.jet.direction_world.map(x=>Number(x).toFixed(3)).join(", ")}]</span></div>
+      <div class="kv"><span class="k">反冲加速度</span><span class="v">${Math.hypot(...comet.jet.recoil_acceleration_m_s2).toExponential(3)} m/s²</span></div>` : ""}
+      <div class="note">尘尾与离子尾为解析外观模型，不作为额外引力粒子；质量损失由服务端 N-body 状态驱动。有效喷流通过质心，不施加自转力矩。</div>
     </div>` : ""}
     <div class="sec">
       <div class="sec-title">辐照 (随轨道变化)</div>
