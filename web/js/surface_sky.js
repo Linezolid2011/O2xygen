@@ -92,6 +92,15 @@ vec3 multipleScattering(float muS,float muV) {
   return texture(uMultiple,vec2(u,v)).rgb;
 }
 ${TONE_GLSL}
+// Final 8-bit output only: static interleaved-gradient sub-gray dither breaks
+// visible quantization bands in smooth twilight gradients. HDR and exposure
+// remain untouched, and fixed gl_FragCoord avoids frame-to-frame flicker.
+float o2Ign(vec2 p) {
+  return fract(52.9829189*fract(dot(p,vec2(0.06711056,0.00583715))));
+}
+vec3 o2ToneOutput(vec3 c,float exposure) {
+  return clamp(preserveTone(c,exposure)+(o2Ign(gl_FragCoord.xy)-0.5)/255.0,0.0,1.0);
+}
 void main() {
   vec2 ndc=vUv*2.0-1.0;
   vec3 dir=normalize(uCameraBasis*vec3(ndc.x*uTanHalfFov*uAspect,ndc.y*uTanHalfFov,-1.0));
@@ -102,7 +111,7 @@ void main() {
     for(int i=0;i<3;i++) if(i<uSunCount)
       direct+=uSunColor[i]*max(uSunDir[i].z,0.0)*uSunVisible[i];
     vec3 color=dir.z<0.0 ? uGround/PI*direct : background+bodies;
-    fragColor=vec4(preserveTone(color,uExposure),1.0);
+    fragColor=vec4(o2ToneOutput(color,uExposure),1.0);
     return;
   }
   if (dir.z<0.0) {
@@ -111,7 +120,7 @@ void main() {
       vec3 s=uSunDir[i];
       ground += uSunColor[i]*max(s.z,0.0)*uSunVisible[i]*solarT(vec3(0,0,uRadius+0.01),s);
     }
-    fragColor=vec4(preserveTone(uGround/PI*ground+bodies,uExposure),1.0);
+    fragColor=vec4(o2ToneOutput(uGround/PI*ground+bodies,uExposure),1.0);
     return;
   }
   vec3 trans=exp(-min(tauToTop(uRadius+0.01,dir.z),vec3(700.0)));
@@ -122,7 +131,7 @@ void main() {
   }
   // Linear HDR composition happens BEFORE display tone mapping. The body
   // target already contains its wavelength-dependent atmospheric extinction.
-  fragColor=vec4(preserveTone(background*trans+radiance+bodies,uExposure),1.0);
+  fragColor=vec4(o2ToneOutput(background*trans+radiance+bodies,uExposure),1.0);
 }
 `;
 
@@ -131,6 +140,38 @@ function localVector(v, observer) {
   return new THREE.Vector3(v[0]*e[0]+v[1]*e[1]+v[2]*e[2],
                            v[0]*n[0]+v[1]*n[1]+v[2]*n[2],
                            v[0]*u[0]+v[1]*u[1]+v[2]*u[2]);
+}
+
+const MULTIPLE_SMOOTH_CACHE = new WeakMap();
+
+function smoothMultipleLut(model) {
+  /** Higher-order MC channels are noisy at low sun elevations. Two separable
+   *  binomial passes are a finite angular reconstruction, not a new radiance
+   *  source: constants and nonnegativity are preserved, and no old cache must
+   *  be rebuilt. Layout is authoritative [sun][view], matching atmosphere_cache.
+   *  WeakMap also makes repeated setAtmosphere(model) idempotent. */
+  if (MULTIPLE_SMOOTH_CACHE.has(model)) return MULTIPLE_SMOOTH_CACHE.get(model);
+  const ns = model.sun_cos.length, nv = model.view_cos.length;
+  let x = model.multiple.map((row) => row.map((v) => [...v]));
+  for (let pass = 0; pass < 2; pass++) {
+    for (const axis of [0, 1]) {
+      const y = x.map((row) => row.map((v) => [...v]));
+      for (let i = 0; i < ns; i++) for (let j = 0; j < nv; j++) {
+        const im = Math.max(0, i - 1), ip = Math.min(ns - 1, i + 1);
+        const jm = Math.max(0, j - 1), jp = Math.min(nv - 1, j + 1);
+        for (let c = 0; c < 3; c++) {
+          y[i][j][c] = axis === 0
+            ? (x[im][j][c] + 2 * x[i][j][c] + x[ip][j][c]) / 4
+            : (x[i][jm][c] + 2 * x[i][j][c] + x[i][jp][c]) / 4;
+        }
+      }
+      x = y;
+    }
+  }
+  const out = { ...model, multiple: x };
+  MULTIPLE_SMOOTH_CACHE.set(model, out);
+  MULTIPLE_SMOOTH_CACHE.set(out, out);
+  return out;
 }
 
 export class SurfaceSky {
@@ -434,6 +475,7 @@ export class SurfaceSky {
   }
 
   setAtmosphere(model) {
+    model = smoothMultipleLut(model);
     this.atmosphere=model;
     const nt=model.mu.length,nh=model.height_m.length;
     const tau=new Float32Array(nt*nh*4);

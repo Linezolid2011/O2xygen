@@ -10,6 +10,20 @@ O₂xygen 作为独立产品演进。
 > **主线说明 —— `0.4.x`**:0.5.x 线因遇到问题大概率长期/永久暂停;
 > 0.4.x 自 0.4.6 起成为主线并持续更新,后续新功能与修复均记录在此。
 
+## [Unreleased]
+
+### 修复
+
+- **实况暮光“彩条”**:高阶 Monte Carlo 多次散射在低太阳高度角下存在逐通道
+  角度噪声,暮光高曝光又将相邻 RGB 量化台阶放大成青绿/蓝色带。现在每次
+  `setAtmosphere` 对 `[sun][view]` 高阶 LUT 做两遍可分离二项式角度平滑
+  (保正、保常数、WeakMap 幂等,旧缓存无需重建),并在最终 tone-map 后加
+  固定屏幕坐标的半灰阶 interleaved-gradient 抖动;HDR、曝光公式、单次散射
+  与物理输入不变,抖动不随帧闪烁。用户报告的 Jasmine Comet Watch 高度
+  28.3°/方位 154.7°场景已复现并验证,白昼和彗星画面同步检查;全套 217 项
+  测试通过。对照:`shots/twilight-band-fix-before.png` /
+  `shots/twilight-band-fix-after.png`。
+
 ## [0.4.8] - 2026-11-29
 
 ### 新增
