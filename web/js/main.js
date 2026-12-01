@@ -195,7 +195,10 @@ async function boot() {
   initPanels(panelCtx);
 
   const catalog = buildCatalog(system, (name) => select(name, true, "catalog"));
-  scene.cb.onStarProps = () => catalog.render();
+  // Live mode owns #catalog while its observation view is mounted. Stellar
+  // evolution polls still update scene materials, but must never rebuild the
+  // ordinary body catalog into the shared live sidebar (0.4.11 regression).
+  scene.cb.onStarProps = () => { if (appMode === "edit") catalog.render(); };
 
   async function select(name, fromUser, source) {
     if (appMode === "live") { await live?.select(name); return; }
