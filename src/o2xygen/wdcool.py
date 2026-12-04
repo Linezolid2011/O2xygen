@@ -9,7 +9,6 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 
-from .constants import R_SUN, L_SUN
 from .stars import StarProperties
 
 

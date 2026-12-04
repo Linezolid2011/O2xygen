@@ -47,8 +47,12 @@ calendar (365.25 d/yr, 12 equal months) as "yyyy-mm-dd From origin".
 from __future__ import annotations
 
 import json
-import numpy as np
+import math
+import os
 from pathlib import Path
+import tempfile
+
+import numpy as np
 
 from .constants import M_SUN
 from .system import System, Body, STAR, BODY, COMET
@@ -60,8 +64,12 @@ VERSION = 4
 
 
 def _json_safe(x):
-    """Coerce extra payloads to plain JSON types (numpy scalars/arrays would
-    otherwise crash json.dumps at autosave time)."""
+    """Return strict, JSON-safe data and reject non-finite numbers.
+
+    Python's JSON encoder otherwise emits non-standard ``NaN``/``Infinity``
+    tokens.  Those values cannot represent a physical save and used to poison
+    both the archive and every browser consumer that parsed it.
+    """
     if isinstance(x, dict):
         return {str(k): _json_safe(v) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
@@ -69,42 +77,91 @@ def _json_safe(x):
     if isinstance(x, np.ndarray):
         return [_json_safe(v) for v in x.tolist()]
     if isinstance(x, (np.floating, np.integer)):
-        return x.item()
+        x = x.item()
+    if isinstance(x, float) and not math.isfinite(x):
+        raise ValueError("world data must contain only finite numbers")
     if isinstance(x, (str, int, float, bool)) or x is None:
         return x
     return str(x)
 
 
+def _finite(value, field: str) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field} must be a finite number") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{field} must be a finite number")
+    return out
+
+
+def _vector(value, field: str) -> np.ndarray:
+    try:
+        out = np.asarray(value, dtype=float).reshape(3).copy()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must contain exactly three finite numbers") from exc
+    if not np.all(np.isfinite(out)):
+        raise ValueError(f"{field} must contain exactly three finite numbers")
+    return out
+
+
 def system_to_dict(system: System) -> dict:
     bodies = []
     for b in system.bodies.values():
+        if b.kind not in (STAR, BODY, COMET):
+            raise ValueError(f"body {b.name!r}: unsupported kind {b.kind!r}")
+        if not isinstance(b.name, str) or not b.name.strip():
+            raise ValueError("body names must be non-empty strings")
+        pos0 = _vector(b.pos0, f"body {b.name!r} pos0_m")
+        vel0 = _vector(b.vel0, f"body {b.name!r} vel0_m")
+        spin_axis = _vector(b.spin_axis, f"body {b.name!r} spin_axis")
+        if np.linalg.norm(spin_axis) <= 0.0:
+            raise ValueError(f"body {b.name!r} spin_axis must be nonzero")
+        spin_rate = _finite(b.spin_rate_rad_s, f"body {b.name!r} spin_rate_rad_s")
+        if spin_rate < 0.0:
+            raise ValueError(f"body {b.name!r} spin_rate_rad_s must be nonnegative")
         # stars: the save stores the INITIAL mass (MIST seed), never the
         # wind-evolved current mass
         mass = b.extra.get("mini_msun", b.mass_kg / M_SUN) * M_SUN \
-            if b.kind == STAR else b.mass_kg
+            if b.kind == STAR else _finite(b.mass_kg, f"body {b.name!r} mass_kg")
+        if mass <= 0.0:
+            raise ValueError(f"body {b.name!r} mass_kg must be positive")
+        radius = _finite(b.radius_m, f"body {b.name!r} radius_m")
+        if radius < 0.0:
+            raise ValueError(f"body {b.name!r} radius_m must be nonnegative")
         d = {
             "name": b.name,
             "kind": b.kind,
             "mass_kg": float(mass),
-            "pos0_m": [float(x) for x in b.pos0],
-            "vel0_m": [float(x) for x in b.vel0],
-            "radius_m": float(b.radius_m),
+            "pos0_m": pos0.tolist(),
+            "vel0_m": vel0.tolist(),
+            "radius_m": radius,
             # spin state is authoritative; rotation_period_s is only a
             # derived display value and is deliberately NOT saved
-            "spin_axis": [float(x) for x in b.spin_axis],
-            "spin_rate_rad_s": float(b.spin_rate_rad_s),
-            "spin_phase_rad": float(b.spin_phase_rad),
+            "spin_axis": spin_axis.tolist(),
+            "spin_rate_rad_s": spin_rate,
+            "spin_phase_rad": _finite(b.spin_phase_rad,
+                                      f"body {b.name!r} spin_phase_rad"),
         }
         if b.kind == STAR:
             # ONLY MIST inputs are persisted. Current mass/radius/luminosity/
             # Teff are runtime outputs and must never become a second truth.
             d.pop("mass_kg", None)
             d.pop("radius_m", None)
-            d["mini_msun"] = float(b.extra.get("mini_msun", b.mass_kg / M_SUN))
-            d["feh"] = float(b.extra.get("feh", 0.0))
-            d["age0_gyr"] = float(b.extra.get("age0_gyr", 1.0))
+            mini = _finite(b.extra.get("mini_msun", b.mass_kg / M_SUN),
+                           f"star {b.name!r} mini_msun")
+            age0 = _finite(b.extra.get("age0_gyr", 1.0),
+                           f"star {b.name!r} age0_gyr")
+            if mini <= 0.0 or age0 < 0.0:
+                raise ValueError(f"star {b.name!r} needs positive mass and nonnegative age")
+            d["mini_msun"] = mini
+            d["feh"] = _finite(b.extra.get("feh", 0.0), f"star {b.name!r} feh")
+            d["age0_gyr"] = age0
         else:
-            d["albedo"] = float(b.albedo)
+            albedo = _finite(b.albedo, f"body {b.name!r} albedo")
+            if not 0.0 <= albedo <= 1.0:
+                raise ValueError(f"body {b.name!r} albedo must be within 0..1")
+            d["albedo"] = albedo
         if b.extra:
             # free-form NON-MIST metadata only (tides, rings, atm, notes)
             extra = b.extra
@@ -145,49 +202,119 @@ def system_to_dict(system: System) -> dict:
 
 
 def save_world(system: System, path: str | Path) -> Path:
+    """Serialize and atomically replace a world without truncating its backup.
+
+    Serialization happens before touching the destination.  The temporary file
+    lives beside it so ``os.replace`` is atomic on the same filesystem; a failed
+    write/replace removes only the temporary file and preserves the old save.
+    """
     path = Path(path)
     if path.suffix != ".oxygen":
         path = path.with_suffix(".oxygen")
+    payload = json.dumps(system_to_dict(system), ensure_ascii=False, indent=2,
+                         allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(system_to_dict(system), ensure_ascii=False,
-                               indent=2), encoding="utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                     dir=path.parent)
+    temporary = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        temporary.unlink(missing_ok=True)
+        raise
     return path
 
 
 def dict_to_system(d: dict) -> System:
+    d = _json_safe(d)
+    if not isinstance(d, dict):
+        raise ValueError("world root must be a JSON object")
     if d.get("format") != FORMAT:
         raise ValueError(f"not an o2xygen world (format={d.get('format')!r})")
-    if int(d.get("version", 0)) > VERSION:
-        raise ValueError(f"world version {d['version']} > supported {VERSION}")
-    system = System(d["name"], origin=d.get("origin"))
+    try:
+        version = int(d.get("version", 0))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("world version must be an integer") from exc
+    if version > VERSION or version < 0:
+        raise ValueError(f"world version {version} is outside supported 0..{VERSION}")
+    name = d.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("world name must be a non-empty string")
+    bodies = d.get("bodies")
+    if not isinstance(bodies, list):
+        raise ValueError("world bodies must be a list")
+    system = System(name, origin=d.get("origin"))
     system.astro_frame = normalize_astro_frame(d.get("astro_frame"))
     # v1 has no wind field: it starts a new zero-wind conservation baseline.
     system.wind = WindLedger.from_dict(d.get("wind"))
-    for bd in d["bodies"]:
-        kind = bd["kind"]
+    for bd in bodies:
+        if not isinstance(bd, dict):
+            raise ValueError("each body must be a JSON object")
+        body_name = bd.get("name")
+        if not isinstance(body_name, str) or not body_name.strip():
+            raise ValueError("body name must be a non-empty string")
+        kind = bd.get("kind")
         if kind not in (STAR, BODY, COMET):
-            raise ValueError(f"body {bd['name']!r}: bad kind {kind!r}")
-        # free-form metadata first; the authoritative schema fields below
-        # always win over any stale duplicates inside extra
-        extra = dict(bd.get("extra") or {})
+            raise ValueError(f"body {body_name!r}: bad kind {kind!r}")
+        raw_extra = bd.get("extra") or {}
+        if not isinstance(raw_extra, dict):
+            raise ValueError(f"body {body_name!r}: extra must be an object")
+        # Free-form metadata first; authoritative schema fields always win over
+        # stale duplicates inside extra.
+        extra = dict(raw_extra)
+        pos0 = _vector(bd.get("pos0_m"), f"body {body_name!r} pos0_m")
+        vel0 = _vector(bd.get("vel0_m"), f"body {body_name!r} vel0_m")
+        spin_axis = _vector(bd.get("spin_axis", [0.0, 0.0, 1.0]),
+                            f"body {body_name!r} spin_axis")
+        if np.linalg.norm(spin_axis) <= 0.0:
+            raise ValueError(f"body {body_name!r} spin_axis must be nonzero")
+        spin_rate = bd.get("spin_rate_rad_s")
+        if spin_rate is not None:
+            spin_rate = _finite(spin_rate, f"body {body_name!r} spin_rate_rad_s")
+            if spin_rate < 0.0:
+                raise ValueError(f"body {body_name!r} spin_rate must be nonnegative")
+        rotation_period = bd.get("rotation_period_s")
+        if spin_rate is None and rotation_period is not None:
+            rotation_period = _finite(rotation_period,
+                                      f"body {body_name!r} rotation_period_s")
+            if rotation_period <= 0.0:
+                raise ValueError(f"body {body_name!r} rotation period must be positive")
+        spin_phase = _finite(bd.get("spin_phase_rad", 0.0),
+                             f"body {body_name!r} spin_phase_rad")
         albedo = 0.0
         if kind == STAR:
-            extra["feh"] = float(bd.get("feh", 0.0))
-            extra["age0_gyr"] = float(bd.get("age0_gyr", 1.0))
-            # the only persisted mass is the MIST INITIAL-mass seed
-            mini = float(bd.get("mini_msun",
-                                float(bd.get("mass_kg", M_SUN)) / M_SUN))
+            extra["feh"] = _finite(bd.get("feh", 0.0), f"star {body_name!r} feh")
+            extra["age0_gyr"] = _finite(bd.get("age0_gyr", 1.0),
+                                        f"star {body_name!r} age0_gyr")
+            legacy_mass = _finite(bd.get("mass_kg", M_SUN),
+                                  f"star {body_name!r} legacy mass_kg")
+            mini = _finite(bd.get("mini_msun", legacy_mass / M_SUN),
+                           f"star {body_name!r} mini_msun")
+            if mini <= 0.0 or extra["age0_gyr"] < 0.0:
+                raise ValueError(f"star {body_name!r} needs positive mass and nonnegative age")
             extra["mini_msun"] = mini
             mass_kg = mini * M_SUN
             radius_m = 0.0                    # computed lazily from MIST
             luminosity_w = 0.0                # never loaded as a second truth
         else:
-            albedo = float(bd.get("albedo", 0.0))
-            mass_kg = float(bd["mass_kg"])
-            radius_m = float(bd.get("radius_m", 0.0))
+            albedo = _finite(bd.get("albedo", 0.0), f"body {body_name!r} albedo")
+            mass_kg = _finite(bd.get("mass_kg"), f"body {body_name!r} mass_kg")
+            radius_m = _finite(bd.get("radius_m", 0.0),
+                               f"body {body_name!r} radius_m")
+            if mass_kg <= 0.0 or radius_m < 0.0 or not 0.0 <= albedo <= 1.0:
+                raise ValueError(
+                    f"body {body_name!r} needs positive mass, nonnegative radius and 0..1 albedo")
             luminosity_w = 0.0
             if kind == COMET and extra.get("atmosphere") is not None:
-                raise ValueError(f"comet {bd['name']!r} cannot have an atmosphere")
+                raise ValueError(f"comet {body_name!r} cannot have an atmosphere")
             if extra.get("atmosphere") is None:
                 extra.pop("atmosphere", None)
             else:
@@ -201,18 +328,11 @@ def dict_to_system(d: dict) -> System:
                 extra["comet"] = normalize_comet_config(
                     extra.get("comet"), mass_kg=mass_kg)
         system.add(Body(
-            bd["name"], kind,
-            mass_kg=mass_kg,
-            pos0=np.array(bd["pos0_m"], dtype=float),
-            vel0=np.array(bd["vel0_m"], dtype=float),
-            radius_m=radius_m,
-            albedo=albedo,
-            rotation_period_s=bd.get("rotation_period_s"),  # legacy fallback
-            spin_axis=np.array(bd.get("spin_axis", [0.0, 0.0, 1.0]), dtype=float),
-            spin_rate_rad_s=bd.get("spin_rate_rad_s"),
-            spin_phase_rad=float(bd.get("spin_phase_rad", 0.0)),
-            luminosity_w=luminosity_w,
-            extra=extra,
+            body_name, kind, mass_kg=mass_kg, pos0=pos0, vel0=vel0,
+            radius_m=radius_m, albedo=albedo,
+            rotation_period_s=rotation_period,  # legacy fallback
+            spin_axis=spin_axis, spin_rate_rad_s=spin_rate,
+            spin_phase_rad=spin_phase, luminosity_w=luminosity_w, extra=extra,
         ))
     from .observation import validate_points
     system.observation_points = validate_points(d.get("observations"), system.bodies)
@@ -226,7 +346,7 @@ def load_world(path: str | Path) -> System:
     text = path.read_text(encoding="utf-8-sig")
     if not text.strip():
         # A zero-byte/whitespace archive is an intentional empty world, not a
-        # JSON syntax failure. The server materializes it as schema v3 on open.
+        # JSON syntax failure. The server materializes it as the current schema.
         return dict_to_system({"format": FORMAT, "version": VERSION,
                                "name": path.stem, "bodies": []})
     return dict_to_system(json.loads(text))

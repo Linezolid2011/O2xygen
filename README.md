@@ -107,14 +107,15 @@ schema v4 新增独立 `comet` 类型及水冰活动/干核库存输入(ADR-0042
   独立结构/温度计算面板。系内恒星使用
   Planck→CIE 黑体颜色,背景星共用 B−V 颜色映射与视星等光通量;实况以
   线性 HDR 合成和天空亮度驱动的显示适应避免白昼满屏亮星(ADR-0039);
-  暮光高阶 LUT 使用保正角度平滑,最终输出以固定亚灰阶抖动抑制色带,
-  旧大气缓存无需重建(ADR-0046)。
+  暮光高阶 LUT 在地平线两侧分别平滑,避免亮度跨地平线渗入黑夜;
+  星空与大气散射采用独立显示曝光上限,最终输出以固定亚灰阶抖动抑制色带。
+  旧 LUT 经光学 v4 指纹自动失效重建(ADR-0046/0050)。
 
 ## 运行
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -e . rebound
+.venv/Scripts/python -m pip install -e .
 .venv/Scripts/python server/app.py        # http://127.0.0.1:8501
 ```
 
@@ -125,11 +126,18 @@ python -m venv .venv
 `http.server`,标量求根/求极值是 `src/o2xygen/optimize.py` 的手写实现;
 测试用 pytest(仅开发期)、UI 烟测用 playwright(仅开发期)。
 
-测试(243 项,含公开参照标定、风损封闭守恒、表面坐标/大气、外观与迁移回归):
+测试含公开参照标定、风损封闭守恒、表面坐标/大气、外观与迁移回归。
+开发工具（pytest / Playwright / Ruff）通过 `dev` extra 安装：
 
 ```bash
+.venv/Scripts/python -m pip install -e ".[dev]"
 .venv/Scripts/python -m pytest
+.venv/Scripts/python scripts/verify_browser.py  # 隔离临时存档 + 真实 Chromium
 ```
+
+浏览器验收使用随机环回端口和临时世界目录，不读取或改写用户存档；可用
+`O2YGEN_SCREENSHOT_DIR` 指定截图输出目录。本次完整审计与兼容性说明见
+`docs/AUDIT-2026-12-01.md`。
 
 ## 数据
 
@@ -158,7 +166,7 @@ J1991.25 原始观测历元,生成的 `hipparcos_*.js` 为 J2000;可用
 src/o2xygen/   物理内核(纯 Python,可独立使用;optimize.py 为手写 Brent/黄金分割)
 server/        标准库 HTTP 服务(Workspace = 活积分器 + 恒星演化耦合)
 web/           原生 ES modules 前端(无构建)
-tests/         243 项标定、守恒与交互验收测试
+tests/         标定、守恒、交互与回归测试（数量以 pytest 收集结果为准）
 docs/          CHANGELOG / ADR 档案(decisions.md)/ 重建笔记(RECON.md)
 shots/         无头 Chrome 截图存档(UI 迭代留痕)
 scripts/       shot.py(截图)/ dbg_scene.py(场景调试)/ repair_world.py(存档修复)

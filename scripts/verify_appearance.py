@@ -1,23 +1,21 @@
-"""Isolated 0.4.1 appearance/editing acceptance on a temporary world copy.
+"""Isolated appearance/editing acceptance on the built-in temporary world.
 
-Never saves the user's world. Starts an in-process HTTP server on a random port,
-copies the current save to a TemporaryDirectory, and closes both server/browser.
+Never reads or saves the user's worlds. Starts an in-process HTTP server on a
+random port and closes both server/browser. O2YGEN_SCREENSHOT_DIR can redirect
+screenshots away from the default shots/ directory.
 """
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 import threading
 from playwright.sync_api import sync_playwright
 
 root = Path(__file__).resolve().parents[1]
-(root / "tmp").mkdir(exist_ok=True)
+shot_dir = Path(os.environ.get("O2YGEN_SCREENSHOT_DIR", root / "shots"))
+shot_dir.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="o2xygen-appearance-") as temp:
-    world_dir = Path(temp) / "白玫瑰"
-    world_dir.mkdir()
-    shutil.copy2(root / "data/worlds/白玫瑰/白玫瑰.oxygen", world_dir / "白玫瑰.oxygen")
-    os.environ["O2YGEN_WORLDS_DIR"] = str(Path(temp))
+    os.environ["O2YGEN_WORLDS_DIR"] = temp
     import sys
     sys.path.insert(0, str(root / "server"))
     import app
@@ -34,10 +32,10 @@ with tempfile.TemporaryDirectory(prefix="o2xygen-appearance-") as temp:
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
             page.goto(url, wait_until="load")
-            page.wait_for_selector("#catalog li.selected", timeout=30000)
-            page.locator('[data-app-mode="edit"]').click()
-            page.wait_for_selector("body.mode-edit")
-            page.evaluate("window.__scene.cb.onSelect('Νεφέλη')")
+            page.wait_for_selector("body.resources-ready", timeout=120000)
+            page.locator("#catalog .bname").get_by_text("Νεφέλη", exact=True).click()
+            page.wait_for_function("document.querySelector('#body-name').textContent === 'Νεφέλη'")
+            page.locator("#btn-edit-body").click()
             page.wait_for_selector("#nonstar-editor:not([hidden])")
             page.locator("#ns-mass").fill("2")
             page.locator("#ns-albedo").fill("0.31")
@@ -58,13 +56,13 @@ with tempfile.TemporaryDirectory(prefix="o2xygen-appearance-") as temp:
               const expected=bodyDisplayColor(b).toArray();
               const actual=s.bodyMeshes['Νεφέλη'].material.uniforms.uBodyColor.value.toArray();
               const trail=s.trailByName['Νεφέλη'].baseColor.toArray();
-              const star=s.system.bodies.find(b=>b.name==='Εἴδωλον');
-              const starDot=document.querySelector('#catalog li[data-name="Εἴδωλον"] .dot');
+              const star=s.system.bodies.find(b=>b.kind==='star');
+              const starDot=document.querySelector(`#catalog li[data-name="${CSS.escape(star.name)}"] .dot`);
               return {bodyHex:bodyHex(b),dot:dot.style.background,
                 sphereError:Math.max(...actual.map((x,i)=>Math.abs(x-expected[i]))),
                 trailError:Math.max(...trail.map((x,i)=>Math.abs(x-expected[i]))),
                 starHex:bodyHex(star),starDot:starDot.style.background,
-                starColor:s.bodyMeshes['Εἴδωλον'].material.color.toArray(),
+                starColor:s.bodyMeshes[star.name].material.color.toArray(),
                 starExpected:bodyDisplayColor(star).toArray(),
                 ambient:s.bodyMeshes['Νεφέλη'].material.uniforms.uAmbient.value,
                 albedo:s.bodyMeshes['Νεφέλη'].material.uniforms.uAlbedo.value};
@@ -102,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix="o2xygen-appearance-") as temp:
               s.camera.position.copy(target).addScaledVector(light,R*4);
               s.camera.near=R*0.01;s.camera.updateProjectionMatrix();s.controls.update();s.update(0);s.render();
             }""")
-            page.screenshot(path=str(root / "shots" / "nonstar-day.png"))
+            page.screenshot(path=str(shot_dir / "nonstar-day.png"))
             page.evaluate("""()=>{
               const s=__scene,g=s.bodyGroups['Νεφέλη'];
               const target=g.position.clone(),light=s.bodyMeshes['Νεφέλη'].material.uniforms.uStarDirection.value[0].clone();
@@ -110,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="o2xygen-appearance-") as temp:
               s.camera.position.copy(target).addScaledVector(light,-R*4);
               s.camera.near=R*0.01;s.camera.updateProjectionMatrix();s.controls.update();s.update(0);s.render();
             }""")
-            page.screenshot(path=str(root / "shots" / "nonstar-night.png"))
+            page.screenshot(path=str(shot_dir / "nonstar-night.png"))
             browser.close()
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=5)

@@ -5,7 +5,7 @@ import pytest
 from o2xygen.atmosphere import (SphericalAtmosphere, default_atmosphere,
     normalize_atmosphere, make_optical_table, sample_optical_table, multiple_scattering)
 from o2xygen.atmosphere_cache import (QUALITY, optics_key, build_atmosphere_lut,
-    load_or_build_atmosphere, spectrum_rgb)
+    load_or_build_atmosphere, spectrum_rgb, _directions)
 
 
 def test_vertical_exponential_column_matches_quadrature():
@@ -134,6 +134,37 @@ def test_cache_is_versioned_rebuildable_and_input_bound(tmp_path):
         assert len(list(tmp_path.glob("*.npz"))) == 1
     finally:
         QUALITY.clear();QUALITY.update(original)
+
+
+def test_horizon_smoothing_does_not_bleed_daylight_into_night():
+    a = default_atmosphere()
+    q = dict(QUALITY, sun_count=3, view_count=3, azimuth_count=2,
+             samples_per_channel=16, orders=3, mu_count=33, height_count=12)
+    model = build_atmosphere_lut(6.371e6, a, q)
+    assert np.max(model["multiple"][0]) == 0.0
+    assert np.max(model["multiple"][1:]) > 0.0
+
+
+def test_optics_kernel_change_invalidates_old_twilight_cache(monkeypatch):
+    import o2xygen.atmosphere_cache as cache
+    a = default_atmosphere()
+    monkeypatch.setattr(cache, "OPTICS_VERSION", 3)
+    old = optics_key(6.371e6, a)
+    monkeypatch.setattr(cache, "OPTICS_VERSION", 4)
+    new = optics_key(6.371e6, a)
+    assert old != new
+
+
+def test_deep_twilight_has_no_residual_high_order_radiance():
+    model = SphericalAtmosphere(6.371e6, default_atmosphere())
+    # Jasmine/Haven regression: these directions bracket the reported -13.5°
+    # star. Current MC must not leave stale blue radiance at any bracket point.
+    for mu in (-1.0 / 3.0, -0.235, -1.0 / 6.0):
+        pairs = _directions(mu, 1.0, 2)
+        result = multiple_scattering(
+            model, np.array([v for v, _ in pairs]),
+            np.array([s for _, s in pairs]), samples=32, orders=4, seed=20261125)
+        assert np.max(result["multiple"]) < 1e-8
 
 
 def test_input_validation_and_normalized_blackbody_spectrum():

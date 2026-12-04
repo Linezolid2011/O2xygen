@@ -50,9 +50,10 @@ async function boot() {
     if (!name) return;
     try {
       const r = await api.worldSave(name.trim());
-      await refreshWorlds();
-      worldSel.value = r.world;
-      $("#ws-name").textContent = r.world;
+      await refreshWorlds();             // save-as creates a copy; it does not switch worlds
+      worldSel.value = system.world;
+      $("#ws-name").textContent = system.world ?? system.name;
+      $("#grid-status").textContent = `✓ 已另存为 ${r.world}（当前世界未切换）`;
     } catch (e) { alert(e.message); }
   });
   await refreshWorlds();
@@ -166,23 +167,31 @@ async function boot() {
   // ---- meta poll (800 ms): star display props, fallback pose/trails, and
   // the evolution watchdog (a job started elsewhere must attach this UI) ----
   let lastEvolveWatchdog = 0;
+  let statePollPromise = null;
   async function pollState() {
-    try {
-      if (uiReady && !evolving && performance.now() - lastEvolveWatchdog > 3000) {
-        lastEvolveWatchdog = performance.now();
-        try {
-          const st = await api.evolveStatus();
-          if (st.state === "running" || st.state === "paused") beginEvolutionUI(st);
-        } catch { /* status probe is best-effort */ }
-      }
-      const snap = await api.state(null);
-      if (!streamLive) {
-        currentDays = snap.t_days;          // degraded mode: poll owns data
-        scene.setSnapshot(snap, true);       //   (records fallback poses too)
-      } else {
-        scene.setSnapshot(snap);            // meta only: stars/radius/Teff
-      }
-    } catch { /* transient server busy: keep last snapshot */ }
+    // Interval ticks and explicit refreshes share one request. Slow responses
+    // must not accumulate an unbounded queue of stale snapshots.
+    if (statePollPromise) return statePollPromise;
+    statePollPromise = (async () => {
+      try {
+        if (uiReady && !evolving && performance.now() - lastEvolveWatchdog > 3000) {
+          lastEvolveWatchdog = performance.now();
+          try {
+            const st = await api.evolveStatus();
+            if (st.state === "running" || st.state === "paused") beginEvolutionUI(st);
+          } catch { /* status probe is best-effort */ }
+        }
+        const snap = await api.state(null);
+        if (!streamLive) {
+          currentDays = snap.t_days;        // degraded mode: poll owns data
+          scene.setSnapshot(snap, true);     //   (records fallback poses too)
+        } else {
+          scene.setSnapshot(snap);          // meta only: stars/radius/Teff
+        }
+      } catch { /* transient server busy: keep last snapshot */ }
+    })();
+    try { return await statePollPromise; }
+    finally { statePollPromise = null; }
   }
   await pollState();
   setInterval(pollState, 800);
@@ -964,5 +973,8 @@ async function boot() {
 }
 
 boot().catch((e) => {
-  document.body.innerHTML = `<pre style="color:#e87a7a;padding:40px">启动失败: ${e.stack}</pre>`;
+  const pre = document.createElement("pre");
+  pre.style.cssText = "color:#e87a7a;padding:40px;white-space:pre-wrap";
+  pre.textContent = `启动失败: ${e?.stack ?? e}`;
+  document.body.replaceChildren(pre);       // error text may contain user world/body names
 });

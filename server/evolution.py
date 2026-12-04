@@ -8,12 +8,12 @@ the pause save; cancelling or failing never writes a save itself.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from pathlib import Path
 
 from o2xygen.constants import DAY
-from o2xygen.nbody import MAX_INTEGRATE_STEPS
 from o2xygen import world as world_mod
 
 WALL_CHUNK_S = 0.4          # target wall time per outer iteration
@@ -34,13 +34,22 @@ class EvolutionJob:
                  speed_days_per_s: float, save_enabled: bool = True):
         if type(save_enabled) is not bool:
             raise TypeError("save_enabled must be a bool")
+        duration_days = float(duration_days)
+        speed_days_per_s = float(speed_days_per_s)
+        if not math.isfinite(duration_days) or duration_days <= 0.0:
+            raise ValueError("duration_days must be finite and positive")
+        if (not math.isfinite(speed_days_per_s) or
+                not (speed_days_per_s > 0.0 or speed_days_per_s == -1.0)):
+            raise ValueError("speed_days_per_s must be finite, positive, or -1")
         self.ws = ws
         self.world_path = Path(world_path)
         t0_days = ws.sim.t_s / DAY
         self.start_days = t0_days
-        self.end_days = t0_days + float(duration_days)
+        self.end_days = t0_days + duration_days
+        if not math.isfinite(self.end_days):
+            raise ValueError("evolution end time must be finite")
         self.done_days = t0_days
-        self.speed = float(speed_days_per_s)
+        self.speed = speed_days_per_s
         self.save_enabled = save_enabled
         self._expected_days = t0_days   # absolute clock the job expects;
         self.state = "running"          # running | paused | done | cancelled | error
@@ -80,7 +89,7 @@ class EvolutionJob:
 
     def set_speed(self, speed_days_per_s: float):
         with self._ctl:
-            if (self.state == "paused" and
+            if (self.state == "paused" and math.isfinite(speed_days_per_s) and
                     (speed_days_per_s > 0 or speed_days_per_s == -1)):
                 self.speed = float(speed_days_per_s)
 
@@ -116,7 +125,7 @@ class EvolutionJob:
     def _run(self):
         ws = self.ws
         chunk_days = CHUNK_STEP_BUDGET * ws.sim.dt_s / DAY
-        last_wall = time.time()
+        last_wall = time.monotonic()
         self._debt_days = 0.0
         try:
             while True:
@@ -126,7 +135,7 @@ class EvolutionJob:
                 # chunk is still running and no new one can start.
                 with self._ctl:
                     st = self.state
-                    now = time.time()
+                    now = time.monotonic()
                     wall_dt = now - last_wall
                     last_wall = now
                     if st in ("cancelled", "error"):

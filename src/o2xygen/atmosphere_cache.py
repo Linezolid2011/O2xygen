@@ -66,12 +66,21 @@ def build_atmosphere_lut(radius_m: float, atmosphere: dict, quality=None) -> dic
                                  orders=int(q["orders"]))
     multi = result["multiple"].reshape(len(sun_cos), len(view_cos),
                                        int(q["azimuth_count"]), 3).mean(axis=2)
-    # Low-order spatial smoothing is the finite LUT reconstruction, not an
-    # invented radiance source. Sum and positivity remain unchanged in sign.
-    padded = np.pad(multi, ((1, 1), (1, 1), (0, 0)), mode="edge")
-    multi = (4*padded[1:-1, 1:-1]
-             + padded[:-2, 1:-1] + padded[2:, 1:-1]
-             + padded[1:-1, :-2] + padded[1:-1, 2:]) / 8.0
+    # Low-order angular smoothing is normalized within each side of the
+    # horizon.  The old edge kernel mixed mu_s<0 with mu_s>=0, smearing bright
+    # twilight into geometric night; bilinear lookup then lit an entire blue
+    # sky.  Restrict neighbors to the same side: constants/nonnegativity are
+    # preserved, but daylight can never bleed across the hard occluder.
+    horizon = int(np.searchsorted(sun_cos, 0.0))
+    smoothed = multi.copy()
+    for lo, hi in ((0, horizon), (horizon, len(sun_cos))):
+        if lo == hi:
+            continue
+        padded = np.pad(multi[lo:hi], ((1, 1), (1, 1), (0, 0)), mode="edge")
+        smoothed[lo:hi] = (4*padded[1:-1, 1:-1]
+                           + padded[:-2, 1:-1] + padded[2:, 1:-1]
+                           + padded[1:-1, :-2] + padded[1:-1, 2:]) / 8.0
+    multi = smoothed
     if not np.all(np.isfinite(multi)) or np.min(multi) < -1e-12:
         raise ValueError("atmospheric precomputation produced invalid radiance")
     multi = np.maximum(multi, 0.0)

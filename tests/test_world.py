@@ -1,4 +1,7 @@
 """ADR-0016: [worldname].oxygen save format — round-trip fidelity."""
+import json
+import math
+
 import numpy as np
 import pytest
 
@@ -106,3 +109,59 @@ def test_extra_metadata_round_trips(tmp_path):
     # MIST outputs are not duplicated in the save's extra payload
     assert "teff_k" not in back.bodies["S1"].extra
     assert back.bodies["S1"].extra["age0_gyr"] == pytest.approx(1.26)
+
+
+@pytest.mark.parametrize("path,value", [
+    (("bodies", 1, "mass_kg"), 0.0),
+    (("bodies", 1, "mass_kg"), math.inf),
+    (("bodies", 1, "radius_m"), -1.0),
+    (("bodies", 1, "albedo"), 1.01),
+    (("bodies", 1, "pos0_m"), [0.0, math.nan, 0.0]),
+    (("bodies", 1, "vel0_m"), [0.0, 0.0]),
+    (("bodies", 1, "spin_axis"), [0.0, 0.0, 0.0]),
+    (("bodies", 1, "spin_rate_rad_s"), math.nan),
+    (("bodies", 0, "mini_msun"), -1.0),
+    (("bodies", 0, "age0_gyr"), -1.0),
+])
+def test_load_rejects_invalid_physical_fields(path, value):
+    data = world_mod.system_to_dict(sample_world())
+    target = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    with pytest.raises(ValueError):
+        world_mod.dict_to_system(data)
+
+
+def test_load_rejects_nonstandard_nonfinite_json(tmp_path):
+    path = tmp_path / "nonfinite.oxygen"
+    data = world_mod.system_to_dict(sample_world())
+    data["bodies"][1].setdefault("extra", {})["bad"] = math.nan
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="finite"):
+        world_mod.load_world(path)
+
+
+def test_save_validation_failure_preserves_existing_file(tmp_path):
+    path = world_mod.save_world(sample_world(), tmp_path / "safe")
+    original = path.read_bytes()
+    broken = sample_world()
+    broken.bodies["b1"].extra["not_finite"] = math.inf
+    with pytest.raises(ValueError, match="finite"):
+        world_mod.save_world(broken, path)
+    assert path.read_bytes() == original
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_atomic_replace_failure_preserves_existing_file(tmp_path, monkeypatch):
+    path = world_mod.save_world(sample_world(), tmp_path / "safe")
+    original = path.read_bytes()
+
+    def fail_replace(_source, _destination):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(world_mod.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failure"):
+        world_mod.save_world(sample_world(), path)
+    assert path.read_bytes() == original
+    assert not list(tmp_path.glob("*.tmp"))

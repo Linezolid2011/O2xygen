@@ -8,6 +8,8 @@ import { blackbodyInfo, bvColor, bodySrgb, STAR_FIELD_VERTEX,
 import { createCometVisuals } from "./comet_visual.js";
 
 const EARTH_FLUX = 1361.0;
+// Star visibility and atmospheric adaptation are separate display controls.
+const SCATTERING_EXPOSURE_CAP = 512.0;
 
 const SKY_VERTEX = `
 precision highp float;
@@ -41,6 +43,7 @@ uniform float uRayleighH;
 uniform float uAerosolH;
 uniform float uG;
 uniform float uExposure;
+uniform float uScatteringScale;
 uniform float uMuSize;
 uniform float uHeightSize;
 uniform float uViewSize;
@@ -131,7 +134,9 @@ void main() {
   }
   // Linear HDR composition happens BEFORE display tone mapping. The body
   // target already contains its wavelength-dependent atmospheric extinction.
-  fragColor=vec4(o2ToneOutput(background*trans+radiance+bodies,uExposure),1.0);
+  // High-sensitivity starlight must not normalize faint atmospheric residue
+  // into daylight. Scattering has its own capped display gain; bodies/stars stay.
+  fragColor=vec4(o2ToneOutput(background*trans+radiance*uScatteringScale+bodies,uExposure),1.0);
 }
 `;
 
@@ -159,9 +164,16 @@ function smoothMultipleLut(model) {
       for (let i = 0; i < ns; i++) for (let j = 0; j < nv; j++) {
         const im = Math.max(0, i - 1), ip = Math.min(ns - 1, i + 1);
         const jm = Math.max(0, j - 1), jp = Math.min(nv - 1, j + 1);
+        // Do not reintroduce the server's horizon-separated boundary during
+        // client smoothing: a sun-angle neighbor on the other side is clamped
+        // to the center, never mixed into geometric night.
+        const left = axis === 0 && i > 0 &&
+          ((model.sun_cos[i - 1] >= 0) === (model.sun_cos[i] >= 0)) ? im : i;
+        const right = axis === 0 && i < ns - 1 &&
+          ((model.sun_cos[i + 1] >= 0) === (model.sun_cos[i] >= 0)) ? ip : i;
         for (let c = 0; c < 3; c++) {
           y[i][j][c] = axis === 0
-            ? (x[im][j][c] + 2 * x[i][j][c] + x[ip][j][c]) / 4
+            ? (x[left][j][c] + 2 * x[i][j][c] + x[right][j][c]) / 4
             : (x[i][jm][c] + 2 * x[i][j][c] + x[i][jp][c]) / 4;
         }
       }
@@ -202,7 +214,7 @@ export class SurfaceSky {
       uRayleigh:{value:new THREE.Vector3()},uAerosol:{value:new THREE.Vector3()},
       uAbsorption:{value:new THREE.Vector3()},uGround:{value:new THREE.Vector3(0.2,0.2,0.2)},
       uRadius:{value:1},uHeight:{value:1},uRayleighH:{value:1},uAerosolH:{value:1},
-      uG:{value:0},uExposure:{value:1},uMuSize:{value:2},uHeightSize:{value:2},
+      uG:{value:0},uExposure:{value:1},uScatteringScale:{value:1},uMuSize:{value:2},uHeightSize:{value:2},
       uViewSize:{value:2},uSunSize:{value:2},uHasAtmosphere:{value:false},
     };
     const material=new THREE.ShaderMaterial({
@@ -458,7 +470,8 @@ export class SurfaceSky {
 
   updateExposure() {
     if(!this.atmosphere || !this.data?.atmosphere){
-      this.exposure=16000;this.skyLevel=0;this.uniforms.uExposure.value=this.exposure;return;
+      this.exposure=16000;this.skyLevel=0;this.uniforms.uExposure.value=this.exposure;
+      this.scatteringScale=1;this.uniforms.uScatteringScale.value=1;return;
     }
     const total=[0,0,0],zenith=[0,0,1];
     for(const star of this.data.bodies.filter(b=>b.kind==='star').slice(0,3)){
@@ -472,6 +485,8 @@ export class SurfaceSky {
     const sensitivity=clamp(0.015/Math.max(this.skyLevel,1e-10),1,2000);
     this.exposure=8*(this.data.atmosphere.exposure??1)*sensitivity;
     this.uniforms.uExposure.value=this.exposure;
+    this.scatteringScale=Math.min(1,SCATTERING_EXPOSURE_CAP/this.exposure);
+    this.uniforms.uScatteringScale.value=this.scatteringScale;
   }
 
   setAtmosphere(model) {

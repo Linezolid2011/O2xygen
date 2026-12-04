@@ -15,7 +15,7 @@ Key properties:
 """
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import numpy as np
 import rebound
@@ -30,11 +30,11 @@ class IntegrateBudgetExceeded(RuntimeError):
 
 
 MAX_INTEGRATE_STEPS = 20_000_000      # ~1-2 min wall at IAS15 speeds
-MAX_CHECKPOINTS = 4_000               # archive thins beyond this (keeps epoch)
+MAX_CHECKPOINTS = 4_000               # archive thins beyond this (keeps earliest)
 
 
 def _thin_checkpoints(times: list, snaps: list):
-    """Halve archive density, always keeping the epoch snapshot. Bounds
+    """Halve archive density, always keeping the earliest snapshot. Bounds
     memory of long sessions (unthinned growth measured at ~5000/s during
     high-speed evolution)."""
     keep = [0] + list(range(2, len(times), 2))
@@ -149,6 +149,11 @@ class NBodySimulation:
         if dt_s is None:
             dt_s = self._default_dt(system, states)
         self.dt_s = float(dt_s)
+        if not np.isfinite(self.dt_s) or self.dt_s <= 0.0:
+            raise ValueError("dt_s must be a positive finite number")
+        checkpoint_every_s = float(checkpoint_every_s)
+        if not np.isfinite(checkpoint_every_s) or checkpoint_every_s <= 0.0:
+            raise ValueError("checkpoint_every_s must be a positive finite number")
         # checkpoint cadence aligned to the fixed step grid
         steps = max(1, int(round(checkpoint_every_s / self.dt_s)))
         self.checkpoint_every_s = steps * self.dt_s
@@ -162,7 +167,8 @@ class NBodySimulation:
         self.sim.t = 0.0
         self.wind = system.wind.at(0.0)
 
-        # checkpoint archive: (times list, snapshot list); epoch always first.
+        # checkpoint archive starts at epoch; a recorded rewind replaces it
+        # with a new branch rooted at that rewind's exact starting state.
         # Each snapshot carries its same-time wind ledger, so restoring a past
         # query never applies the current aggregate wind to an earlier state.
         self._cp_times: list[float] = [0.0]
@@ -215,6 +221,20 @@ class NBodySimulation:
                 np.array([p.vxyz for p in ps]),
                 self.wind.at(float(self.sim.t)))
 
+    def _store_checkpoint(self) -> None:
+        """Insert the current state in time order, replacing an exact duplicate."""
+        t_s = float(self.sim.t)
+        snap = self._snapshot()
+        i = bisect_left(self._cp_times, t_s)
+        if i < len(self._cp_times) and self._cp_times[i] == t_s:
+            self._cp_snaps[i] = snap
+        else:
+            self._cp_times.insert(i, t_s)
+            self._cp_snaps.insert(i, snap)
+        if len(self._cp_times) > MAX_CHECKPOINTS:
+            self._cp_times, self._cp_snaps = _thin_checkpoints(
+                self._cp_times, self._cp_snaps)
+
     def _restore(self, snap: tuple, t_s: float) -> rebound.Simulation:
         sim = self._fresh_sim()
         masses, pos, vel = snap[:3]       # raw copies carry wind separately
@@ -234,15 +254,20 @@ class NBodySimulation:
                 for name, i in self._index.items()}
 
     def state_at(self, t_s: float) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-        """Non-destructive: restore nearest checkpoint, integrate the rest."""
+        """Non-destructive: restore the latest usable checkpoint and integrate."""
         t_s = float(t_s)
+        if not np.isfinite(t_s):
+            raise ValueError("query time must be finite")
+        if not self._order:
+            # Match integrate_to(): an empty world has no physics, and raw
+            # REBOUND copies raise NoParticles if asked to integrate one.
+            return {}
         if t_s == self.sim.t:
             return self.live_state()
         cp = self._cp_times
-        if t_s >= 0:
-            i = bisect_right(cp, t_s) - 1
-        else:
-            i = 0 if cp[0] >= t_s else (bisect_right(cp, t_s) - 1)
+        # Before the earliest archived state, integrate backward from that
+        # state; this also handles fresh rewind branches whose epoch changed.
+        i = max(0, bisect_right(cp, t_s) - 1)
         # same hang protection as integrate_to, measured from the checkpoint
         # we would actually restore from
         need = int(abs(t_s - cp[i]) / self.dt_s) + 1
@@ -268,6 +293,8 @@ class NBodySimulation:
         shared workspace lock (a user-typed span of 1e6 yr at dt=0.17 d is
         billions of steps)."""
         t_s = float(t_s)
+        if not np.isfinite(t_s):
+            raise ValueError("integration target time must be finite")
         if not self._order:
             # REBOUND raises NoParticles for N=0. An empty world has no
             # physics to integrate, but its authoritative clock still advances.
@@ -283,6 +310,13 @@ class NBodySimulation:
                 f"leap of {(t_s - self.sim.t)/DAY:.3g} d needs ~{need} steps "
                 f"> budget {MAX_INTEGRATE_STEPS} (dt={self.dt_s/DAY:.3g} d): "
                 "shrink the span or raise dt")
+        if direction < 0.0 and record_checkpoints and t_s != self.sim.t:
+            # Rewinding is destructive and starts a new dynamical branch from
+            # the CURRENT masses/wind.  Keeping older snapshots would mix mass
+            # histories at duplicate times and make bisect-based restores
+            # ambiguous.  Seed the replacement branch with its exact start.
+            self._cp_times = [float(self.sim.t)]
+            self._cp_snaps = [self._snapshot()]
         self.sim.dt = self.dt_s * direction
         cad = self.checkpoint_every_s
         while (t_s - self.sim.t) * direction > 0.5 * self.dt_s:
@@ -306,16 +340,7 @@ class NBodySimulation:
                         target = prv
             self.sim.integrate(target, exact_finish_time=1)
             if record_checkpoints and target != t_s:
-                snap = self._snapshot()
-                if direction > 0:
-                    self._cp_times.append(float(self.sim.t))
-                    self._cp_snaps.append(snap)
-                else:
-                    self._cp_times.insert(0, float(self.sim.t))
-                    self._cp_snaps.insert(0, snap)
-                if len(self._cp_times) > MAX_CHECKPOINTS:
-                    self._cp_times, self._cp_snaps = _thin_checkpoints(
-                        self._cp_times, self._cp_snaps)
+                self._store_checkpoint()
         # final polish: the loop may exit up to 0.5 dt short of t_s - land
         # exactly on the requested time
         if self.sim.t != t_s:
@@ -330,16 +355,7 @@ class NBodySimulation:
         mass/spin/tide operators for that boundary have been applied.  Replacing
         a same-time entry also makes post-evolution settlement idempotent.
         """
-        t_s = float(self.sim.t)
-        snap = self._snapshot()
-        if self._cp_times and self._cp_times[-1] == t_s:
-            self._cp_snaps[-1] = snap
-        else:
-            self._cp_times.append(t_s)
-            self._cp_snaps.append(snap)
-        if len(self._cp_times) > MAX_CHECKPOINTS:
-            self._cp_times, self._cp_snaps = _thin_checkpoints(
-                self._cp_times, self._cp_snaps)
+        self._store_checkpoint()
 
     # --------------------------------------------------------- physics hooks
     def update_masses(self, mass_kg: dict[str, float],

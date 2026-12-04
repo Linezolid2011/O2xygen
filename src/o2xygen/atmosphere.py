@@ -11,7 +11,7 @@ import math
 import numpy as np
 
 MODEL = "spherical_exponential"
-OPTICS_VERSION = 3  # exact segment CDF, finite ground, grazing-refined TOA table
+OPTICS_VERSION = 4  # horizon-separated twilight LUT reconstruction
 
 
 def default_atmosphere() -> dict:

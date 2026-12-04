@@ -9,6 +9,7 @@ radius and current mass fall out consistently. That triangulates his whole
 star pipeline (grid choice, interpolation, evolution application).
 """
 from pathlib import Path
+import numpy as np
 import pytest
 
 # grids ship with the repo: .data/MIST-compact volumes, extracted on first
@@ -96,3 +97,39 @@ def test_eep_phase_and_segments(grid):
     assert len(seg) >= 3
     assert all(s["end_logage"] >= s["start_logage"] for s in seg)
     assert grid.phase_segments(1.0, 0.0) is seg   # cached, not recomputed
+
+
+def test_expired_track_does_not_create_stellar_mass_gain(grid):
+    """Regression: the 1.28 track endpoint must not vanish from the bracket."""
+    before = grid.evaluate(1.29, 0.0, 4643554171.244147)
+    after = grid.evaluate(1.29, 0.0, 4644440308.103679)
+    # The old survivor-only interpolation jumped to 1.2787646 Msun here.
+    assert before.mass_msun == pytest.approx(0.8430347349, rel=1e-9)
+    assert after.mass_msun == pytest.approx(0.8430331197, rel=1e-9)
+    assert after.mass_msun <= before.mass_msun
+
+
+@pytest.mark.parametrize("nominal_mass", [50.0, 125.0])
+def test_massive_track_uses_metadata_mini_and_current_star_mass(grid, nominal_mass):
+    """Mini comes from metadata even after substantial early massive-star wind."""
+    from o2xygen.constants import L_SUN
+    from o2xygen.stars import load_track
+
+    path = MIST_DIR / "feh_p0.00" / f"{int(nominal_mass * 100):05d}M.track.eep"
+    tr = load_track(path)
+    assert np.all(tr["mini"] == nominal_mass)
+    assert np.all(tr["mass"] <= nominal_mass)
+
+    # evaluate() clamps to 1 Myr.  At an exact initial-mass node, every output
+    # must match that same track interpolated in log age, not a neighbouring
+    # track selected by its already-depleted first-retained current mass.
+    order = np.argsort(tr["age_yr"])
+    logage = np.log10(1.0e6)
+    logages = np.log10(tr["age_yr"][order])
+    want_mass = 10.0 ** np.interp(logage, logages,
+                                  np.log10(tr["mass"][order]))
+    want_logl = np.interp(logage, logages, tr["logL"][order])
+    got = grid.evaluate(nominal_mass, 0.0, 1.0e6)
+    assert got.mass_msun == pytest.approx(want_mass, rel=1e-12)
+    assert np.log10(got.luminosity_w / L_SUN) == pytest.approx(
+        want_logl, abs=1e-12)

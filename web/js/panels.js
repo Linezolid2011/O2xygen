@@ -4,6 +4,7 @@ import { tempChart } from "./charts.js";
 import { teffColor } from "./scene3d.js";
 import { bodyHex } from "./color.js";
 import { AU, DAY } from "./kepler.js";
+import { escapeHTML } from "./dom.js";
 
 const $ = (sel) => document.querySelector(sel);
 const fmt = (x, digits = 4) =>
@@ -16,8 +17,11 @@ let current = null;             // current body name
 let chart = null;               // temperature chart handle
 let lastTempData = null;
 let lastBodyData = null;        // latest /api/body response (osculating etc.)
-let lastIrrDays = null;         // refreshIrradiation throttling state
-let lastIrrAt = 0;
+let lastIrrDays = null;         // last successfully rendered authoritative time
+let lastIrrAt = 0;              // attempt throttle, including transient failures
+let irradiationPromise = null;  // shared in-flight request; never queue duplicates
+let irradiationFlightDays = null;
+let irradiationPending = false; // one follow-up for a newer time/forced selection
 let paramsNeedsRefresh = false; // params tab fell back to "等待快照…"
 
 export function setPanelMode(mode) {
@@ -45,7 +49,7 @@ export function initPanels(context) {
           // every catalog selection while the user is looking at params
           computeTemp().catch((e) => {
             const box = $("#tp-chart");
-            if (box) box.innerHTML = `<div class="note err">温度表不可用:${e.message}</div>`;
+            if (box) box.innerHTML = `<div class="note err">温度表不可用:${escapeHTML(e.message)}</div>`;
           });
         }
       }
@@ -156,42 +160,59 @@ async function renderParams(b) {
 }
 
 async function refreshIrradiation(force = false) {
-  // stores lastBodyData (osculating period, flux) for renderParams
+  // Stores lastBodyData (osculating period, flux) for renderParams. Idle clock
+  // ticks must not re-fetch an unchanged snapshot; explicit selection/edit
+  // refreshes still bypass that check. During evolution, changing time keeps
+  // the existing 300 ms throttle and at most one follow-up request.
   if (!current) return;
-  // throttle: this is driven by the timeline rAF loop while playing — a full
-  // server integration per frame would flood the backend
   const days = ctx.getTimeDays();
   const now = performance.now();
-  if (!force && lastIrrDays !== null &&
-      Math.abs(days - lastIrrDays) < 0.5 && now - lastIrrAt < 300) return;
-  lastIrrDays = days;
+  if (irradiationPromise) {
+    if (force || days !== irradiationFlightDays) irradiationPending = true;
+    return irradiationPromise;
+  }
+  if (!force && lastIrrDays !== null && days === lastIrrDays) return;
+  if (!force && now - lastIrrAt < 300) return;
   lastIrrAt = now;
   const body = current;
-  let d;
-  try { d = await api.body(body, null); }   // null = 当前时刻(锁内解析,不拨动活时钟)
-  catch { return; }             // transient: keep the previous irradiation readout
-  if (body !== current) return;
-  lastBodyData = d;
-  if (paramsNeedsRefresh || d.body?.kind === "comet") {
-    // Fill a pending orbit, and keep comet activity/production/current mass
-    // live as evolution polls arrive. Rebuild also refreshes the 辐照 section.
-    paramsNeedsRefresh = false;
-    const b = ctx.system.bodies.find((x) => x.name === body);
-    if (b) {
-      if (b.kind === "comet") b.mass_kg = d.body.mass_kg;
-      renderParams(b);
+  irradiationFlightDays = days;
+  irradiationPromise = (async () => {
+    let d;
+    try { d = await api.body(body, null); } // current time resolved inside server lock
+    catch { return; }          // transient: keep previous readout; later ticks may retry
+    if (body !== current) return;
+    lastIrrDays = days;
+    lastBodyData = d;
+    if (paramsNeedsRefresh || d.body?.kind === "comet") {
+      // Fill a pending orbit, and keep comet activity/production/current mass
+      // live as evolution polls arrive. Rebuild also refreshes the 辐照 section.
+      paramsNeedsRefresh = false;
+      const b = ctx.system.bodies.find((x) => x.name === body);
+      if (b) {
+        if (b.kind === "comet") b.mass_kg = d.body.mass_kg;
+        renderParams(b);
+      }
+    }
+    const el = $("#irradiation-live");
+    if (!el) return;
+    const rows = Object.entries(d.illumination)
+      .filter(([k]) => k !== "total")
+      .map(([k, v]) => `<div class="kv"><span class="k">${escapeHTML(k)}</span><span class="v">${fmt(v, 5)} W/m²</span></div>`)
+      .join("");
+    el.innerHTML = `
+      ${rows}
+      <div class="kv"><span class="k">总和</span><span class="v accent">${fmt(d.flux_wm2, 5)} W/m²</span></div>
+      ${d.t_eq_k ? `<div class="kv"><span class="k">平衡温度 (昼侧)</span><span class="v">${fmt(d.t_eq_k, 2)} K</span></div>` : ""}`;
+  })();
+  try { return await irradiationPromise; }
+  finally {
+    irradiationPromise = null;
+    irradiationFlightDays = null;
+    if (irradiationPending) {
+      irradiationPending = false;
+      void refreshIrradiation(true);
     }
   }
-  const el = $("#irradiation-live");
-  if (!el) return;
-  const rows = Object.entries(d.illumination)
-    .filter(([k]) => k !== "total")
-    .map(([k, v]) => `<div class="kv"><span class="k">${k}</span><span class="v">${fmt(v, 5)} W/m²</span></div>`)
-    .join("");
-  el.innerHTML = `
-    ${rows}
-    <div class="kv"><span class="k">总和</span><span class="v accent">${fmt(d.flux_wm2, 5)} W/m²</span></div>
-    ${d.t_eq_k ? `<div class="kv"><span class="k">平衡温度 (昼侧)</span><span class="v">${fmt(d.t_eq_k, 2)} K</span></div>` : ""}`;
 }
 
 /* -------- star estimation (MIST) -------- */
@@ -237,7 +258,7 @@ function wireStarEstimate(b) {
         <div class="kv"><span class="k">当前损失率 |star_mdot|</span><span class="v">${r.mdot_msun_yr.toExponential(3)} M☉/年</span></div>
         <div class="kv"><span class="k">累计损失</span><span class="v">${fmt(r.cumulative_loss_msun, 5)} M☉</span></div>`;
     } catch (e) {
-      out.innerHTML = `<div class="err">${e.message}</div>`;
+      out.innerHTML = `<div class="err">${escapeHTML(e.message)}</div>`;
     }
   });
 }
@@ -300,7 +321,7 @@ async function runStructure() {
     out.innerHTML = structureHTML(r);
   } catch (e) {
     if (body === current && document.getElementById("st-result")) {
-      out.innerHTML = `<div class="err">${e.message}</div>`;
+      out.innerHTML = `<div class="err">${escapeHTML(e.message)}</div>`;
     }
   }
 }
@@ -379,8 +400,8 @@ function renderAtmosphere(b) {
     gases.forEach(([name, pct], i) => {
       const row = document.createElement("div");
       row.className = "gas-row";
-      row.innerHTML = `<span class="grow">${name}</span>
-        <input class="pct" type="number" step="0.1" min="0" max="100" value="${pct}">
+      row.innerHTML = `<span class="grow">${escapeHTML(name)}</span>
+        <input class="pct" type="number" step="0.1" min="0" max="100" value="${escapeHTML(pct)}">
         <span style="color:var(--text-faint)">%</span>
         <button class="icon-btn" style="width:24px;height:24px" title="移除">×</button>`;
       row.querySelector("button").addEventListener("click", () => { row.remove(); updateSum(); });
@@ -482,7 +503,7 @@ function renderAtmosphere(b) {
     // a far-away sim position can make the leap back to epoch exceed the
     // integration budget: show the reason, do not kill the app boot
     const box = $("#tp-chart");
-    if (box) box.innerHTML = `<div class="note err">温度表不可用:${e.message}</div>`;
+    if (box) box.innerHTML = `<div class="note err">温度表不可用:${escapeHTML(e.message)}</div>`;
   }
 }
 
@@ -538,7 +559,7 @@ function renderIntro(b) {
   const T = (lastBodyData && lastBodyData.period_days) ?? null;
   el.innerHTML = `
     <div class="intro-md">
-      <h4>${b.name}</h4>
+      <h4>${escapeHTML(b.name)}</h4>
       <p>${kindLabel},瞬时轨道相对系统质心。</p>
       ${osc && T ? `<p>瞬时半长轴约 ${fmt(osc.a_m / AU, 2)} AU,周期约 ${fmt(T / 365.25, 2)} 年(N-body 实时状态,非固定轨道)。</p>` : ""}
       <p>质量约 ${b.kind === "star" ? fmt(scaled(b.mass_kg, 1.98847e30), 2) + " M☉" : b.kind === "comet" ? fmt(b.mass_kg, 3) + " kg" : fmt(b.mass_kg / 5.9722e24, 2) + " M⊕"},

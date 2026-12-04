@@ -223,7 +223,9 @@ def test_total_angular_momentum_includes_tides_and_structure():
     ws = Workspace(_binary(STAR, love_k2=0.02),
                    grid_getter=lambda: _EvolvingGrid())
     before = ws.state_at(None)["conservation"]["total"]
-    ws.advance_to(20.0)
+    # Structural evolution commits on the absolute yearly grid, not at an
+    # arbitrary 20-day request endpoint (which made physics chunk-dependent).
+    ws.advance_to(YEAR / DAY)
     after = ws.state_at(None)["conservation"]["total"]
     scale = np.linalg.norm(before["angular_momentum_kg_m2_s"])
     np.testing.assert_allclose(after["angular_momentum_kg_m2_s"],

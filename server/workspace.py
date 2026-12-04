@@ -23,6 +23,10 @@ from o2xygen.nbody import (NBodySimulation, IntegrateBudgetExceeded,
 from o2xygen.system import System, Body, STAR, COMET
 
 EVOLVE_CADENCE_S = 1.0 * 365.25 * DAY   # stellar evolution update cadence
+TIDE_CADENCE_S = 5.0 * DAY              # short-timescale secular tidal cadence
+# Bound Python/REBOUND operator calls independently of the integrator's step
+# budget. In particular, a million-year request must not mean a million loops.
+MAX_EVOLUTION_STOPS = 20_000
 SECONDS_PER_YEAR = 365.25 * DAY
 # Constant-time-lag tide defaults (ADR-0023). Per-body extra overrides:
 # love_k2, tidal_dt_s, inertia_factor (I = inertia_factor * M * R^2).
@@ -54,9 +58,8 @@ class Workspace:
             self._settled = self._apply_evolution_at(0.0)
         except Exception:
             pass
-        if self._comet_names():
-            self._attach_checkpoint_spins(self.sim, self.sim.t_s,
-                                          self._spin_map(self.sim.t_s))
+        self._attach_checkpoint_spins(self.sim, self.sim.t_s,
+                                      self._spin_map(self.sim.t_s))
 
     # ------------------------------------------------------ internal helpers
     def _star_props_at(self, t_s: float) -> dict[str, dict]:
@@ -147,7 +150,7 @@ class Workspace:
         phase advance (display-only; no orbital extrapolation)."""
         if t_s is None:
             t_s = self.sim.t_s
-        dt = max(0.0, t_s - self._spin_epoch_s)
+        dt = t_s - self._spin_epoch_s
         return {n: {"w": b.spin_vector(),
                     "phase": (b.spin_phase_rad + b.spin_rate_rad_s * dt)
                              % (2.0 * np.pi)}
@@ -258,9 +261,17 @@ class Workspace:
                       "phase": float(sp.get("phase", sp.get("phase_rad", 0.0)))}
         return out
 
+    def _spins_at(self, spins: dict, epoch_s: float, t_s: float) -> dict:
+        """Advance a spin map with signed time inside a constant-spin interval."""
+        out = self._copy_spin_map(spins)
+        for sp in out.values():
+            rate = float(np.linalg.norm(sp["w"]))
+            sp["phase"] = (sp["phase"] + rate * (t_s - epoch_s)) % (2.0 * np.pi)
+        return out
+
     def _attach_checkpoint_spins(self, sim, t_s: float, spins: dict) -> None:
         """Store same-epoch w/phase alongside mass/position/velocity/wind."""
-        if not self._comet_names() or sim is not self.sim:
+        if sim is not self.sim:
             return
         for i in range(len(sim._cp_times) - 1, -1, -1):
             if np.isclose(sim._cp_times[i], t_s, rtol=1e-12, atol=1e-6):
@@ -329,7 +340,8 @@ class Workspace:
         return {"axis": axis, "rate_rad_s": rate, "phase_rad": phase}
 
     def _evolve_comets_between(self, sim, t_from: float, t_to: float,
-                               record: bool, wind, spins=None) -> None:
+                               record: bool, wind, spins=None,
+                               spin_epoch_s: float | None = None) -> None:
         """Operator-split comet mass loss with activity-aware substeps.
 
         Stellar evolution may use year-scale cadence stops, but a comet can
@@ -341,10 +353,28 @@ class Workspace:
         stays at its epoch input while gravity alone rewinds/propagates p/v.
         """
         names = self._comet_names()
-        if not names or t_to <= t_from:
+        if spin_epoch_s is None:
+            spin_epoch_s = t_from
+        if spins is None and t_to > t_from:
+            spins = self._spin_map(t_from)
+            if spin_epoch_s != t_from:
+                spins = self._spins_at(spins, t_from, spin_epoch_s)
+        if t_to <= t_from:
             self._integrate(sim, t_to, record)
             return
-        spin_epoch_s = t_from
+        if not names:
+            self._integrate(sim, t_to, record)
+            if record and sim is self.sim:
+                # NBodySimulation archives intermediate boundaries before this
+                # interval's final stellar/tidal operator. Their spins are
+                # nevertheless same-epoch states: w is constant within the
+                # interval and only the phase advances. The outer operator
+                # records and attaches the final boundary after tides below.
+                for cp_t in list(sim._cp_times):
+                    if t_from < cp_t < t_to:
+                        self._attach_checkpoint_spins(
+                            sim, cp_t, self._spins_at(spins, spin_epoch_s, cp_t))
+            return
         if spins is None:
             spins = self._spin_map(t_from)
         if t_from < 0.0:
@@ -393,15 +423,15 @@ class Workspace:
                 if rate > 0.0 and available > 0.0:
                     step = min(step, 0.005 * available / rate)
             checkpoint = None
-            if is_live and record:
-                # A REBOUND checkpoint inside [prev,nxt] would lack this whole
-                # interval's mass/wind event. Align activity stops to cadence
-                # and archive only AFTER the event at that same epoch.
-                cadence = sim.checkpoint_every_s
-                checkpoint = np.floor(prev / cadence) * cadence + cadence
-                if checkpoint <= prev:
-                    checkpoint += cadence
-                step = min(step, checkpoint - prev)
+            # Cadence boundaries are physical activity stops on live, job and
+            # restored-copy paths alike. Otherwise record=True would add a stop
+            # (and a different trapezoid) that historical replay never applies.
+            # Only the live recorded path archives the post-event snapshot.
+            cadence = self.sim.checkpoint_every_s
+            checkpoint = np.floor(prev / cadence) * cadence + cadence
+            if checkpoint <= prev:
+                checkpoint += cadence
+            step = min(step, checkpoint - prev)
             # Never demand sub-integration-step Python events for an extreme
             # draft. apply_mass_loss still enforces the dry inventory floor.
             step = min(t_to - prev, max(step, min(self.sim.dt_s, t_to - prev)))
@@ -469,11 +499,14 @@ class Workspace:
 
     def _evolve_between(self, t_from: float, t_to: float,
                         record: bool = True) -> None:
-        """Apply adiabatic stellar evolution on cadence stops in (t_from, t_to].
-        Cadence is adaptive: at most ~200 evolution updates per leap, so a
-        user-typed million-year span can never degenerate into a million
-        one-year integrate calls. `record` propagates to the integrator
-        (evolution passes False: irreversible leaps archive no checkpoints)."""
+        """Apply adiabatic stellar evolution on the fixed physical cadence.
+
+        Stops are anchored to the absolute simulation-time grid, never derived
+        from the caller's span: evolution-job chunks and one-shot queries must
+        not choose different stellar/tidal physics. `record` propagates to the
+        integrator (evolution passes False: irreversible leaps archive no
+        checkpoints).
+        """
         self._evolve_sim_between(self.sim, t_from, t_to, record=record)
 
     def _evolve_sim_between(self, sim, t_from: float, t_to: float,
@@ -481,12 +514,27 @@ class Workspace:
                             wind=None, radii: dict | None = None) -> None:
         """Evolve a live simulation or a private raw rebound copy.
 
-        Every path carries its own same-time wind ledger and radius map.  Raw
-        copies must never mutate the live ledger/catalog, but otherwise use
-        the exact same mass-event, structural-spin and tidal operators.
+        Every path carries its own same-time wind ledger and radius map. Raw
+        copies must never mutate the live ledger/catalog. Stellar and tidal
+        operators commit ONLY on their absolute physical time grids. An
+        arbitrary request/job endpoint integrates gravity (and comet activity)
+        but never creates an extra stellar/tidal stop, so 0->20 and 0->10->20
+        have the same stellar/tidal operator sequence. A pending partial tidal
+        interval is applied in full when its absolute boundary is reached.
+        Comet production still samples its activity-aware trapezoids at each
+        requested endpoint; that adaptive mass-loss approximation is separate
+        from the fixed stellar/tidal cadence invariant.
         """
         if t_to <= t_from:
             return
+        tide_stops = max(0, int(np.floor(t_to / TIDE_CADENCE_S))
+                         - int(np.floor(t_from / TIDE_CADENCE_S)))
+        star_stops = max(0, int(np.floor(t_to / EVOLVE_CADENCE_S))
+                         - int(np.floor(t_from / EVOLVE_CADENCE_S)))
+        if tide_stops + star_stops > MAX_EVOLUTION_STOPS:
+            raise IntegrateBudgetExceeded(
+                f"evolution span needs ~{tide_stops + star_stops} cadence stops "
+                f"> budget {MAX_EVOLUTION_STOPS}: shrink the span")
         is_live = sim is self.sim
         particles = sim.sim.particles if is_live else sim.particles
         idx = self.sim._index                # copies share the live ordering
@@ -496,50 +544,80 @@ class Workspace:
             if not is_live:
                 raise ValueError("raw evolution requires a private wind ledger")
             wind = sim.wind
+        star_cad = EVOLVE_CADENCE_S
+        tide_cad = TIDE_CADENCE_S
+        star_epoch = np.floor(t_from / star_cad) * star_cad
+        tide_epoch = float(np.floor(t_from / tide_cad) * tide_cad)
         if radii is None:
             radii = {n: float(b.radius_m)
                      for n, b in self.system.bodies.items()}
             if not is_live:
-                # A checkpoint may be older than the live catalog radius.
-                for n, v in self._star_props_at(t_from).items():
+                # Radius belongs to the last COMMITTED stellar stop, not the
+                # arbitrary restored/query time between stops.
+                for n, v in self._star_props_at(star_epoch).items():
                     radii[n] = float(v["radius_m"])
-        span = t_to - t_from
-        cad = max(EVOLVE_CADENCE_S, span / 200.0)
-        # first cadence stop STRICTLY after t_from, and always include t_to:
-        # the old ceil() loop skipped the final endpoint for short leaps, so
-        # a 5-day advance applied no spin/tide update at all
-        tau = np.floor(t_from / cad) * cad + cad
+        if tide_epoch != t_from:
+            # `spins` arrives displayed at t_from. Rewind only its phase to the
+            # last committed tide stop; w has remained constant in the tail.
+            rewound = self._spins_at(spins, t_from, tide_epoch)
+            spins.clear()
+            spins.update(rewound)
+        next_tide = float(tide_epoch + tide_cad)
+        if next_tide <= t_from:
+            next_tide += tide_cad
+        next_star = float(star_epoch + star_cad)
+        if next_star <= t_from:
+            next_star += star_cad
         prev = t_from
         while True:
-            t_stop = float(min(tau, t_to))
-            self._evolve_comets_between(sim, prev, t_stop, record, wind,
-                                        spins=spins)
-            props = self._star_props_at(t_stop)
-            if props:
-                self._conserve_structural_spin(props, particles, idx,
-                                               spins, radii)
-                masses = {k: v["mass_kg"] for k, v in props.items()}
-                if is_live:
-                    sim.update_masses(masses, record_wind=True)
-                    self._apply_star_props(props)
-                else:
-                    update_sim_masses(sim, idx, masses, wind,
-                                      record_wind=True)
-                radii.update({k: float(v["radius_m"])
-                              for k, v in props.items()})
-            self._apply_tides(sim, prev, t_stop, spins, radii=radii)
-            if record and is_live and self._comet_names():
+            t_stop = float(min(t_to, next_tide, next_star))
+            at_tide = next_tide == t_stop
+            at_star = next_star == t_stop
+            self._evolve_comets_between(
+                sim, prev, t_stop, record, wind, spins=spins,
+                spin_epoch_s=tide_epoch)
+            if at_star:
+                props = self._star_props_at(t_stop)
+                if props:
+                    self._conserve_structural_spin(props, particles, idx,
+                                                   spins, radii)
+                    masses = {k: v["mass_kg"] for k, v in props.items()}
+                    if is_live:
+                        sim.update_masses(masses, record_wind=True)
+                        self._apply_star_props(props)
+                    else:
+                        update_sim_masses(sim, idx, masses, wind,
+                                          record_wind=True)
+                    radii.update({k: float(v["radius_m"])
+                                  for k, v in props.items()})
+            if at_tide:
+                self._apply_tides(sim, tide_epoch, t_stop, spins, radii=radii)
+                tide_epoch = t_stop
+            if record and is_live:
                 cadence = sim.checkpoint_every_s
                 boundary = round(t_stop / cadence) * cadence
                 if np.isclose(t_stop, boundary, rtol=1e-12, atol=1e-6):
-                    # Final boundary snapshots include comet loss, stellar mass
-                    # events, structural spin and tides at this SAME epoch.
+                    # Snapshot AFTER every operator due at this same epoch.
+                    # If tides are not due, advance only the display phase.
+                    checkpoint_spins = self._spins_at(spins, tide_epoch, t_stop)
                     sim.record_checkpoint()
-                    self._attach_checkpoint_spins(sim, t_stop, spins)
+                    self._attach_checkpoint_spins(sim, t_stop, checkpoint_spins)
             prev = t_stop
+            if at_tide:
+                next_tide += tide_cad
+            if at_star:
+                next_star += star_cad
             if t_stop >= t_to:
                 break
-            tau += cad
+        if tide_epoch != t_to:
+            # No arbitrary-endpoint torque: expose uniform spin through the
+            # uncommitted tail. The next call rewinds this phase to tide_epoch
+            # before applying the full interval at the absolute boundary.
+            displayed = self._spins_at(spins, tide_epoch, t_to)
+            spins.clear()
+            spins.update(displayed)
+            if is_live:
+                self._write_live_spins(spins, t_to)
 
     @staticmethod
     def _integrate(sim, t_s: float, record: bool):
@@ -572,11 +650,18 @@ class Workspace:
         """(raw rebound sim, spin map, wind ledger) at t_s.
 
         Future queries start from the LIVE snapshot; past queries restore the
-        nearest checkpoint's same-time ledger.  Comet checkpoints also carry
-        same-time w/phase so rotating jets never replay with a future spin.
+        nearest checkpoint's same-time ledger. Every checkpoint also carries
+        same-time w/phase so historical spins and rotating comet jets never
+        replay with a future spin.
         """
         now = self.sim.t_s
         if t_s >= now:
+            need = int(abs(t_s - now) / self.sim.dt_s) + 1
+            if need > MAX_INTEGRATE_STEPS:
+                raise IntegrateBudgetExceeded(
+                    f"query at {(t_s - now)/DAY:.3g} d from the live state "
+                    f"needs ~{need} steps > budget {MAX_INTEGRATE_STEPS} "
+                    f"(dt={self.sim.dt_s/DAY:.3g} d): shrink the span or raise dt")
             snap = self.sim._snapshot()
             sim = self.sim._restore(snap, now)
             spins = self._spin_map(now)
@@ -601,7 +686,11 @@ class Workspace:
             self._evolve_sim_between(sim, cp[i], t_s, spins=spins, wind=wind)
         else:                                   # before the epoch: plain rewind
             sim.dt = -abs(self.sim.dt_s)
-            sim.integrate(t_s, exact_finish_time=1)
+            self._integrate(sim, t_s, False)
+            # Gravity rewinds, but there is no earlier tidal/comet operator to
+            # replay. Uniform spin therefore uses signed time from the restored
+            # checkpoint, rather than clamping pre-epoch phases to that epoch.
+            spins = self._spins_at(spins, cp[i], t_s)
         return sim, spins, wind
 
     def state_at(self, t_days: float | None) -> dict:
@@ -687,7 +776,6 @@ class Workspace:
             bodies[name] = {"p": [float(x) for x in r],
                             "v": [float(x) for x in v],
                             "m": float(ps[i].m)}
-        origin = self.system.origin      # metadata only (ADR-0022)
         # ADR-0022: osculating elements are computed against the barycenter
         # of everything EXCEPT the body itself, with mu = G*M_tot. For a
         # two-body system this is EXACTLY the relative orbit; for a
@@ -769,8 +857,16 @@ class Workspace:
                     self.system.bodies[n], tail_states, self.system.stars(),
                     tail_lum, current_mass_kg=float(ps[idx[n]].m),
                     spin=spins[n])
+        # Display properties are evaluated at the requested instant, but spin
+        # angular momentum must use the radii of the last COMMITTED stellar
+        # operator (the same epoch as the dynamical masses being serialized).
+        committed_star_t = max(0.0, np.floor(t_s / EVOLVE_CADENCE_S)
+                               * EVOLVE_CADENCE_S)
+        conservation_props = (props if committed_star_t == t_s else
+                              self._star_props_at(committed_star_t))
         conservation = self._conservation_dict(
-            names_order, ms, pos_arr, vel_arr, spins, props, wind, t_s)
+            names_order, ms, pos_arr, vel_arr, spins, conservation_props,
+            wind, t_s)
         return {
             "t_days": float(t_s / DAY),
             "dt_s": float(self.sim.dt_s),
@@ -840,6 +936,16 @@ class Workspace:
         # 400-sample integration starved poses/evolution for seconds whenever
         # the user switched between non-star bodies (2026-11-17 report).
         with self.lock:
+            # Sampling partitions the integration into many short calls. Check
+            # the cumulative physical span up front so that partitioning cannot
+            # bypass the same budget enforced on every individual time leap.
+            span_s = abs(float(span_days) * DAY)
+            need = int(span_s / self.sim.dt_s) + 1
+            if need > MAX_INTEGRATE_STEPS:
+                raise IntegrateBudgetExceeded(
+                    f"flux series of {span_days:.3g} d needs ~{need} cumulative "
+                    f"steps > budget {MAX_INTEGRATE_STEPS} "
+                    f"(dt={self.sim.dt_s/DAY:.3g} d): shrink the span or raise dt")
             t0 = self.sim.t_s
             snap = self.sim._snapshot()
             sim = self.sim._restore(snap, t0)

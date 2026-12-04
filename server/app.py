@@ -33,6 +33,8 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
+from functools import wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,7 +50,7 @@ from o2xygen.constants import AU, DAY, L_SUN, M_EARTH, M_SUN, R_EARTH_MEAN, R_SU
 from o2xygen.kepler import Elements, elements_to_state
 from o2xygen.system import System, Body, STAR, BODY, COMET
 from o2xygen.temperature import equilibrium_temperature
-from o2xygen.nbody import IntegrateBudgetExceeded
+from o2xygen.nbody import IntegrateBudgetExceeded, MAX_INTEGRATE_STEPS
 from o2xygen import mass_radius, structure as struct_mod
 from o2xygen import world as world_mod
 from o2xygen.astroframe import (normalize_astro_frame, position_radec,
@@ -82,6 +84,7 @@ class HttpError(Exception):
 _GRID = {"grid": None, "loading": False, "error": None, "n_tracks": 0,
          "wd_grid": None, "wd_error": None, "n_wd_tracks": 0,
          "cool_grid": None, "cool_error": None, "n_cool_sequences": 0}
+_GRID_LOCK = threading.Lock()
 
 
 def _load_grid():
@@ -138,10 +141,13 @@ def _load_grid():
 
 
 def _grid_getter():
-    if _GRID["grid"] is None and not _GRID["loading"] and _GRID["error"] is None:
-        _GRID["loading"] = True
-        threading.Thread(target=_load_grid, daemon=True).start()
-    return _GRID["grid"]
+    # The check-and-start is one transaction: concurrent first contacts must not
+    # extract the same tracks and overwrite the same pickle cache in parallel.
+    with _GRID_LOCK:
+        if _GRID["grid"] is None and not _GRID["loading"] and _GRID["error"] is None:
+            _GRID["loading"] = True
+            threading.Thread(target=_load_grid, daemon=True).start()
+        return _GRID["grid"]
 
 
 def _evaluate_stellar(mini_msun: float, feh: float, age_yr: float,
@@ -155,6 +161,79 @@ def _evaluate_stellar(mini_msun: float, feh: float, age_yr: float,
 
 # ------------------------------------------------------------- workspace -----
 from workspace import Workspace          # noqa: E402
+
+
+class _StateGate:
+    """Reader/writer gate for the legacy SYSTEM/WS/CURRENT_WORLD globals.
+
+    API readers hold a shared read lease, so expensive private-copy queries can
+    overlap without observing a half-published world switch. Writers are
+    exclusive and reentrant; waiting writers prevent read-side starvation.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._waiting_writers = 0
+        self._writer_thread = None
+        self._writer_depth = 0
+
+    @contextmanager
+    def read(self):
+        ident = threading.get_ident()
+        with self._condition:
+            nested_writer = self._writer_thread == ident
+            if not nested_writer:
+                while self._writer_thread is not None or self._waiting_writers:
+                    self._condition.wait()
+                self._readers += 1
+        if nested_writer:
+            yield
+            return
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def write(self):
+        ident = threading.get_ident()
+        with self._condition:
+            nested = self._writer_thread == ident
+            if nested:
+                self._writer_depth += 1
+            else:
+                self._waiting_writers += 1
+                try:
+                    while self._writer_thread is not None or self._readers:
+                        self._condition.wait()
+                finally:
+                    self._waiting_writers -= 1
+                self._writer_thread = ident
+                self._writer_depth = 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._writer_depth -= 1
+                if not nested:
+                    self._writer_thread = None
+                    self._condition.notify_all()
+
+
+_STATE_GATE = _StateGate()
+
+
+def _state_write(function):
+    """Serialize a direct API mutation with HTTP world/evolution transitions."""
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        with _STATE_GATE.write():
+            return function(*args, **kwargs)
+    return guarded
 
 
 def _worlds_dir() -> Path:
@@ -218,16 +297,37 @@ SYSTEM = _load_system(INITIAL_WORLD)
 WS = Workspace(SYSTEM, grid_getter=_grid_getter,
                wd_grid_getter=lambda: _GRID["wd_grid"],
                cool_grid_getter=lambda: _GRID["cool_grid"])
+WS._generation = 0
 CURRENT_WORLD = INITIAL_WORLD
 
 
 def _rebuild(system: System, name: str) -> None:
     global SYSTEM, WS, CURRENT_WORLD
-    SYSTEM = system
-    WS = Workspace(system, grid_getter=_grid_getter,
-                   wd_grid_getter=lambda: _GRID["wd_grid"],
-                   cool_grid_getter=lambda: _GRID["cool_grid"])
-    CURRENT_WORLD = name
+    with _STATE_GATE.write():
+        generation = getattr(WS, "_generation", 0) + 1
+        replacement = Workspace(system, grid_getter=_grid_getter,
+                                wd_grid_getter=lambda: _GRID["wd_grid"],
+                                cool_grid_getter=lambda: _GRID["cool_grid"])
+        replacement._generation = generation
+        # HTTP readers hold the gate for their whole dispatch. These three
+        # assignments therefore become one externally visible publication.
+        SYSTEM = system
+        WS = replacement
+        CURRENT_WORLD = name
+
+
+def _mark_pose_changed(ws=None):
+    """Invalidate SSE pose history even when the simulation clock is unchanged."""
+    ws = WS if ws is None else ws
+    with ws.lock:
+        ws._generation = getattr(ws, "_generation", 0) + 1
+
+
+def _rollback_workspace(snapshot: System, name: str):
+    try:
+        _rebuild(snapshot, name)
+    except Exception:
+        log.error("workspace rollback failed\n%s", traceback.format_exc())
 
 
 def body_json(b: Body, properties_ready: bool = True) -> dict:
@@ -286,9 +386,12 @@ def _body_float(body: dict, key: str, default=None, required: bool = False) -> f
             raise HttpError(400, f"missing required field '{key}'")
         return default
     try:
-        return float(v)
-    except (TypeError, ValueError):
+        value = float(v)
+    except (TypeError, ValueError, OverflowError):
         raise HttpError(400, f"field '{key}' must be a number")
+    if not math.isfinite(value):
+        raise HttpError(400, f"field '{key}' must be finite")
+    return value
 
 
 def _body_str(body: dict, key: str, default=None, required: bool = False) -> str:
@@ -307,9 +410,31 @@ def _query_float(query: dict, key: str) -> float | None:
     if not v:
         return None
     try:
-        return float(v[0])
-    except (TypeError, ValueError):
+        value = float(v[0])
+    except (TypeError, ValueError, OverflowError):
         raise HttpError(400, f"query parameter '{key}' must be a number")
+    if not math.isfinite(value):
+        raise HttpError(400, f"query parameter '{key}' must be finite")
+    return value
+
+
+def _require_integration_budget(span_days: float, description: str) -> None:
+    """Preflight raw-copy work that Workspace cannot bound on our behalf."""
+    steps = abs(span_days) * DAY / WS.sim.dt_s
+    if not math.isfinite(steps) or steps + 1 > MAX_INTEGRATE_STEPS:
+        raise HttpError(
+            413, f"{description} needs ~{steps:.3g} steps > budget "
+            f"{MAX_INTEGRATE_STEPS} (dt={WS.sim.dt_s/DAY:.3g} d)")
+
+
+def _state_query_time(query: dict) -> float | None:
+    t_days = _query_float(query, "t_days")
+    if t_days is not None:
+        with WS.lock:
+            future_days = t_days - WS.sim.t_s / DAY
+            if future_days > 0:
+                _require_integration_budget(future_days, "forward state query")
+    return t_days
 
 
 # ------------------------------------------------------------------ API ------
@@ -329,7 +454,7 @@ def api_get_state(query):
     sim time; any explicit t_days is answered from a checkpoint-restored copy
     and never moves the shared clock."""
     try:
-        return WS.state_at(_query_float(query, "t_days"))
+        return WS.state_at(_state_query_time(query))
     except IntegrateBudgetExceeded as e:
         raise HttpError(413, str(e))
 
@@ -339,7 +464,7 @@ def api_get_body(name, query):
     if b is None:
         raise HttpError(404, f"no body '{name}'")
     try:
-        got = WS.flux_at(name, _query_float(query, "t_days"))
+        got = WS.flux_at(name, _state_query_time(query))
     except IntegrateBudgetExceeded as e:
         raise HttpError(413, str(e))
     ill = got["illumination"]
@@ -382,6 +507,10 @@ def api_structure(name, body):
     model = _body_str(body, "model", "prem")
     rotation_h = _body_float(body, "rotation_h", 24.0)
     m_earth = mass_earth if mass_earth else b.mass_kg / M_EARTH
+    if model not in ("prem", "zeng2019"):
+        raise HttpError(400, f"unknown structure model {model!r}")
+    if rotation_h <= 0.0:
+        raise HttpError(400, "rotation_h must be positive")
     model_used = model
     try:
         r_earth = mass_radius.radius_earth_r(m_earth, cmf, model=model)
@@ -400,6 +529,8 @@ def api_structure(name, body):
     m_kg = m_earth * M_EARTH
     rho = m_kg / (4 / 3 * np.pi * r_m**3)
     omega = 2 * np.pi / (rotation_h * 3600.0)
+    if not math.isfinite(omega):
+        raise HttpError(400, "rotation_h produces a non-finite spin rate")
     mu = gm(m_kg)
     f_slow = struct_mod.flattening_slow_rotation(mu, r_m, omega)
     g_eq, g_pole = struct_mod.gravity_pair(mu, r_m, omega)
@@ -429,6 +560,13 @@ def api_temperature(name, body):
     regime = _body_str(body, "regime", "dayside")
     span_days = _body_float(body, "span_days", 3652.5)
     n_req = _body_float(body, "n", 13)
+    if not 0.0 <= albedo <= 1.0:
+        raise HttpError(400, "albedo must be within 0..1")
+    if regime not in ("dayside", "fast_rotator", "substellar"):
+        raise HttpError(400, f"unknown temperature regime {regime!r}")
+    if span_days < 0.0:
+        raise HttpError(400, "span_days must be nonnegative")
+    _require_integration_budget(span_days, "temperature series")
 
     dense_raw = WS.flux_series_forward(name, span_days, 400)
     def to_row(r):
@@ -458,10 +596,9 @@ def api_star_estimate(body):
     """Returns (payload, status): 503 with a loading notice while the grid is
     still being built (the client maps 503 to a retry hint)."""
     if _GRID["grid"] is None:
-        if not _GRID["loading"] and _GRID["error"] is None:
-            _GRID["loading"] = True
-            threading.Thread(target=_load_grid, daemon=True).start()
-        return {"ready": False, "loading": True}, 503
+        _grid_getter()
+        return {"ready": False, "loading": _GRID["loading"],
+                "error": _GRID["error"]}, 503
     mass_msun = _body_float(body, "mass_msun", 1.29)
     feh = _body_float(body, "feh", 0.10)
     age_gyr = _body_float(body, "age_gyr", 1.26)
@@ -548,6 +685,7 @@ def api_star_preview(body):
             "phase": phase, "phase_segments": segments}
 
 
+@_state_write
 def api_star_edit(body):
     """Save a stellar draft from edit mode. Only MIST inputs (initial mass,
     Fe/H, epoch age) and spin are editable. Current mass/radius/luminosity/
@@ -603,43 +741,54 @@ def api_star_edit(body):
     axis = axis / np.linalg.norm(axis)
     rate = 2.0 * np.pi / (period_h * 3600.0) if period_h > 0.0 else 0.0
 
-    with WS.lock:
-        b.extra["mini_msun"] = mini
-        b.extra["feh"] = feh
-        b.extra["age0_gyr"] = age0
-        if use_cool:
-            b.extra["wd_mass_msun"] = wd_mass
-            b.extra["wd_formation_age_gyr"] = wd_formation
-            b.extra["wd_envelope"] = wd_envelope
-        else:
-            for key in ("wd_mass_msun", "wd_formation_age_gyr", "wd_envelope"):
-                b.extra.pop(key, None)
-        grid = _grid_getter()
-        if grid is None:
-            raise HttpError(503, "MIST 网格尚未就绪")
-        try:
-            p = _evaluate_stellar(mini, feh,
-                                  age0 * 1e9 + WS.sim.t_s / (365.25 * DAY),
-                                  body=b)
-        except ValueError as e:
-            raise HttpError(400, str(e))
-        # current properties are always computed, never user-supplied
-        b.mass_kg = p.mass_msun * M_SUN
-        b.radius_m = p.radius_m
-        b.luminosity_w = p.luminosity_w
-        b.extra["teff_k"] = p.teff_k
-        b.extra["luminosity_w"] = b.luminosity_w
-        b.set_spin_vector(axis * rate, b.spin_phase_rad)
-        WS.sim.update_masses({name: b.mass_kg}, record_wind=False)
-        # A manual edit is NOT a wind event.  Establish a new closed-system
-        # baseline: clear old wind, set Q=P=0 by a uniform translation/boost,
-        # and discard checkpoints containing the old mass and coordinates.
-        WS.sim.reset_conservation_epoch(recenter=True)
-    world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    # Evaluate against a draft, not the live body: a loading grid or an
+    # off-grid draft must leave the current world byte-for-byte untouched.
+    extra = dict(b.extra)
+    extra.update({"mini_msun": mini, "feh": feh, "age0_gyr": age0})
+    if use_cool:
+        extra.update({"wd_mass_msun": wd_mass,
+                      "wd_formation_age_gyr": wd_formation,
+                      "wd_envelope": wd_envelope})
+    else:
+        for key in ("wd_mass_msun", "wd_formation_age_gyr", "wd_envelope"):
+            extra.pop(key, None)
+    grid = _grid_getter()
+    if grid is None:
+        raise HttpError(503, "MIST 网格尚未就绪")
+    try:
+        p = _evaluate_stellar(
+            mini, feh, age0 * 1e9 + WS.sim.t_s / (365.25 * DAY),
+            body=SimpleNamespace(extra=extra))
+    except ValueError as e:
+        raise HttpError(400, str(e))
+
+    snapshot = WS.snapshot_for_save()
+    world_name = CURRENT_WORLD
+    try:
+        with WS.lock:
+            b.extra.clear()
+            b.extra.update(extra)
+            # current properties are always computed, never user-supplied
+            b.mass_kg = p.mass_msun * M_SUN
+            b.radius_m = p.radius_m
+            b.luminosity_w = p.luminosity_w
+            b.extra["teff_k"] = p.teff_k
+            b.extra["luminosity_w"] = b.luminosity_w
+            b.set_spin_vector(axis * rate, b.spin_phase_rad)
+            WS.sim.update_masses({name: b.mass_kg}, record_wind=False)
+            # A manual edit is NOT a wind event. Establish a new closed-system
+            # baseline and discard checkpoints in the old inertial frame.
+            WS.sim.reset_conservation_epoch(recenter=True)
+            _mark_pose_changed(WS)
+        world_mod.save_world(WS.snapshot_for_save(), _world_path(world_name))
+    except Exception:
+        _rollback_workspace(snapshot, world_name)
+        raise
     return {"ok": True, "body": body_json(b)}
 
 
 # ------------------------------------------------------- non-star editing ---
+@_state_write
 def api_body_edit(body):
     """Commit non-star mass/albedo/RGB/spin/atmosphere inputs.
 
@@ -687,6 +836,7 @@ def api_body_edit(body):
     except ValueError as e:
         raise HttpError(400, str(e))
     mass_kg = mass_kg_input if mass_kg_input is not None else mass_earth * M_EARTH
+    _finite([mass_kg])
     comet_config = None
     if b.kind == COMET:
         from o2xygen.comet import normalize_comet_config
@@ -707,30 +857,36 @@ def api_body_edit(body):
                 draft_cfg, mass_kg=mass_kg, reset_inventory=reset_inventory)
         except (TypeError, ValueError) as e:
             raise HttpError(400, str(e))
-    with WS.lock:
-        # Editing spin creates a new phase definition at the CURRENT live
-        # epoch, not at the old save epoch. Snapshot rebasing preserves it.
-        b.set_spin_vector(axis * (2*np.pi / (period_h*3600) if period_h else 0),
-                          np.radians(phase_deg))
-        spins = WS._spin_map(WS.sim.t_s)
-        spins[name] = {"w": b.spin_vector(), "phase": b.spin_phase_rad}
-        WS._write_live_spins(spins, WS.sim.t_s)
-        particle = WS.sim.sim.particles[WS.sim._index[name]]
-        if float(particle.m) != mass_kg:
-            WS.sim.update_masses({name: mass_kg}, record_wind=False)
-            WS.sim.wind.clear(WS.sim.t_s)
-            WS.sim._cp_times = [float(WS.sim.t_s)]
-            WS.sim._cp_snaps = [WS.sim._snapshot()]
-        b.mass_kg = mass_kg
-        b.albedo = albedo
-        b.extra["color_rgb"] = color_rgb
-        if comet_config is not None:
-            b.extra["comet"] = comet_config
-        if atmosphere is None:
-            b.extra.pop("atmosphere", None)
-        else:
-            b.extra["atmosphere"] = atmosphere
-    world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    snapshot = WS.snapshot_for_save()
+    world_name = CURRENT_WORLD
+    try:
+        with WS.lock:
+            # Editing spin creates a new phase definition at the CURRENT live
+            # epoch, not at the old save epoch. Snapshot rebasing preserves it.
+            b.set_spin_vector(axis * (2*np.pi / (period_h*3600) if period_h else 0),
+                              np.radians(phase_deg))
+            spins = WS._spin_map(WS.sim.t_s)
+            spins[name] = {"w": b.spin_vector(), "phase": b.spin_phase_rad}
+            WS._write_live_spins(spins, WS.sim.t_s)
+            particle = WS.sim.sim.particles[WS.sim._index[name]]
+            if float(particle.m) != mass_kg:
+                WS.sim.update_masses({name: mass_kg}, record_wind=False)
+                WS.sim.wind.clear(WS.sim.t_s)
+                WS.sim._cp_times = [float(WS.sim.t_s)]
+                WS.sim._cp_snaps = [WS.sim._snapshot()]
+            b.mass_kg = mass_kg
+            b.albedo = albedo
+            b.extra["color_rgb"] = color_rgb
+            if comet_config is not None:
+                b.extra["comet"] = comet_config
+            if atmosphere is None:
+                b.extra.pop("atmosphere", None)
+            else:
+                b.extra["atmosphere"] = atmosphere
+        world_mod.save_world(WS.snapshot_for_save(), _world_path(world_name))
+    except Exception:
+        _rollback_workspace(snapshot, world_name)
+        raise
     return {"ok": True, "body": body_json(b)}
 
 
@@ -752,6 +908,7 @@ def api_body_preview(body):
 
 
 # ------------------------------------------------------------ delete body ---
+@_state_write
 def api_body_delete(body):
     """Delete one body and its observation points at the current live epoch.
 
@@ -824,6 +981,8 @@ def _body_draft(data: dict):
     kind = _body_str(data, "kind", BODY)
     if not name or kind not in (STAR, BODY, COMET):
         raise HttpError(400, "名称不能为空,类型须为恒星、非恒星或彗星")
+    if "/" in name or len(name) > 120:
+        raise HttpError(400, "名称不得包含 '/' 且长度不得超过 120 个字符")
     if name in SYSTEM.bodies:
         raise HttpError(400, "名称已存在")
     star_out = nonstar_out = None
@@ -906,6 +1065,7 @@ def _body_draft(data: dict):
                 mv * (M_EARTH if mu == "earth" else M_JUPITER))
         radius = rv * R_EARTH_MEAN if ru == "earth" else rv * 1000.0
         rho = 3.0 * mass / (4.0 * np.pi * radius**3)
+        _finite([mass, radius, rho], "派生质量/半径/密度必须为有限数值")
         candidate = Body(name, kind, mass_kg=mass, radius_m=radius,
                          albedo=albedo, spin_axis=axis,
                          spin_rate_rad_s=2*np.pi/(period_h*3600) if period_h else 0.0,
@@ -1013,6 +1173,7 @@ def _draft_placement(data: dict, mass_kg: float, radius_m: float | None = None):
                      "messages": messages}
     else:
         raise HttpError(400, "未知放置方式")
+    _finite([*pos, *vel], "派生位置/速度必须为有限数值")
     return {"p": [float(x) for x in pos], "v": [float(x) for x in vel],
             "parent": parent,
             "parent_p": None if parent_p is None else [float(x) for x in parent_p],
@@ -1038,6 +1199,7 @@ def api_add_body_preview(body):
     return _draft_response(body)
 
 
+@_state_write
 def api_add_body(body):
     if _evolution_active():
         raise HttpError(409, "推演进行中,不能添加天体")
@@ -1046,29 +1208,36 @@ def api_add_body(body):
     with WS.lock:
         candidate, _, _ = _body_draft(body)
         placement = _draft_placement(body, candidate.mass_kg)
-        candidate.pos0 = np.asarray(placement["p"], dtype=float)
-        candidate.vel0 = np.asarray(placement["v"], dtype=float)
-        candidate.extra["placed_at_s"] = WS.sim.t_s
-        SYSTEM.add(candidate)
-        WS.sim.sim.add(m=candidate.mass_kg, x=candidate.pos0[0],
-                       y=candidate.pos0[1], z=candidate.pos0[2],
-                       vx=candidate.vel0[0], vy=candidate.vel0[1],
-                       vz=candidate.vel0[2])
-        WS.sim._order.append(candidate.name)
-        WS.sim._index[candidate.name] = len(WS.sim._order) - 1
-        # Keep the user's ABSOLUTE draft p/v and every existing body unchanged.
-        # Membership edits start a fresh wind history, but are not an alignment
-        # or Galilean boost.  Rebuild checkpoints and then reload for a new dt.
-        WS.sim.wind.clear(float(WS.sim.t_s))
-        WS.sim._cp_times = [float(WS.sim.t_s)]
-        WS.sim._cp_snaps = [WS.sim._snapshot()]
-    world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
-    _rebuild(_load_system(CURRENT_WORLD), CURRENT_WORLD)
+    snapshot = WS.snapshot_for_save()
+    world_name = CURRENT_WORLD
+    try:
+        with WS.lock:
+            candidate.pos0 = np.asarray(placement["p"], dtype=float)
+            candidate.vel0 = np.asarray(placement["v"], dtype=float)
+            candidate.extra["placed_at_s"] = WS.sim.t_s
+            SYSTEM.add(candidate)
+            WS.sim.sim.add(m=candidate.mass_kg, x=candidate.pos0[0],
+                           y=candidate.pos0[1], z=candidate.pos0[2],
+                           vx=candidate.vel0[0], vy=candidate.vel0[1],
+                           vz=candidate.vel0[2])
+            WS.sim._order.append(candidate.name)
+            WS.sim._index[candidate.name] = len(WS.sim._order) - 1
+            # Membership edits start a fresh wind history, not an alignment
+            # or Galilean boost. Rebuild checkpoints and reload for a new dt.
+            WS.sim.wind.clear(float(WS.sim.t_s))
+            WS.sim._cp_times = [float(WS.sim.t_s)]
+            WS.sim._cp_snaps = [WS.sim._snapshot()]
+        world_mod.save_world(WS.snapshot_for_save(), _world_path(world_name))
+    except Exception:
+        _rollback_workspace(snapshot, world_name)
+        raise
+    _rebuild(_load_system(world_name), world_name)
     return {"ok": True, "name": candidate.name,
             "body": body_json(SYSTEM.bodies[candidate.name])}
 
 
 # ------------------------------------------------------------- evolution ----
+@_state_write
 def api_evolve_start(body):
     if _evolution_active():
         raise HttpError(409, "已有推演在进行中")
@@ -1081,10 +1250,13 @@ def api_evolve_start(body):
         raise HttpError(400, "推演时长必须为正")
     if not (speed_days_per_s > 0 or speed_days_per_s == -1):
         raise HttpError(400, "推演速度必须为正或全速哨兵 -1")
-    job = EvolutionJob(WS, _world_path(CURRENT_WORLD),
-                       duration_days, speed_days_per_s, save_enabled)
-    _EVOLUTION["job"] = job
+    try:
+        job = EvolutionJob(WS, _world_path(CURRENT_WORLD),
+                           duration_days, speed_days_per_s, save_enabled)
+    except ValueError as e:
+        raise HttpError(400, str(e))
     job.start()
+    _EVOLUTION["job"] = job
     return job.status()
 
 
@@ -1095,10 +1267,12 @@ def api_evolve_pause():
 
 
 def api_evolve_resume():
-    _job_or_404().resume()
-    return _job_or_404().status()
+    job = _job_or_404()
+    job.resume()
+    return job.status()
 
 
+@_state_write
 def api_evolve_cancel():
     # per spec: only a PAUSED evolution may be cancelled outright; cancelling
     # ROLLS BACK to the synchronous pause save - the live workspace is rebuilt
@@ -1184,6 +1358,7 @@ def api_list_worlds():
     return {"worlds": _world_names(), "current": CURRENT_WORLD}
 
 
+@_state_write
 def api_world_load(body):
     if _evolution_active():
         raise HttpError(409, "推演进行中,不能切换世界")
@@ -1192,6 +1367,7 @@ def api_world_load(body):
     return {"ok": True, "world": name}
 
 
+@_state_write
 def api_world_save(body):
     if _evolution_active():
         raise HttpError(409, "推演进行中,不能另存为(推演正在自动覆盖当前存档)")
@@ -1203,6 +1379,7 @@ def api_world_save(body):
     return {"ok": True, "world": path.stem}
 
 
+@_state_write
 def api_world_align(body):
     """Confirmed edit action: center the bodies and remove barycentric drift.
 
@@ -1214,11 +1391,18 @@ def api_world_align(body):
         raise HttpError(409, "推演进行中,不能对齐世界")
     if body.get("confirm") is not True:
         raise HttpError(400, "对齐操作需要明确确认")
-    with WS.lock:
-        (shift, before, after, boost,
-         velocity_before, velocity_after) = WS.sim.align_barycenter_to_origin()
-    world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
-    return {"ok": True, "world": CURRENT_WORLD,
+    snapshot = WS.snapshot_for_save()
+    world_name = CURRENT_WORLD
+    try:
+        with WS.lock:
+            (shift, before, after, boost,
+             velocity_before, velocity_after) = WS.sim.align_barycenter_to_origin()
+            _mark_pose_changed(WS)
+        world_mod.save_world(WS.snapshot_for_save(), _world_path(world_name))
+    except Exception:
+        _rollback_workspace(snapshot, world_name)
+        raise
+    return {"ok": True, "world": world_name,
             "translation_m": [float(x) for x in shift],
             "barycenter_before_m": [float(x) for x in before],
             "barycenter_after_m": [float(x) for x in after],
@@ -1235,6 +1419,7 @@ def api_get_astroframe():
             "position_radec": position_radec(f)}
 
 
+@_state_write
 def api_save_astroframe(body):
     if _evolution_active():
         raise HttpError(409, "推演进行中,不能修改世界天文坐标")
@@ -1242,11 +1427,17 @@ def api_save_astroframe(body):
         f = normalize_astro_frame(body)
     except (TypeError, ValueError) as e:
         raise HttpError(400, str(e))
-    SYSTEM.astro_frame = f
-    WS.system.astro_frame = f
-    # metadata edits are persisted with the same epoch-consistent snapshot
-    # semantics as 另存为/autosave; this also advances epoch_jd_tt correctly
-    world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    previous = SYSTEM.astro_frame
+    try:
+        SYSTEM.astro_frame = f
+        WS.system.astro_frame = f
+        # Metadata edits use the same epoch-consistent snapshot semantics as
+        # 另存为/autosave; this also advances epoch_jd_tt correctly.
+        world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    except Exception:
+        SYSTEM.astro_frame = previous
+        WS.system.astro_frame = previous
+        raise
     return api_get_astroframe()
 
 
@@ -1283,7 +1474,6 @@ def api_get_sky(query):
         # The fixed world origin, not the moving barycenter, anchors the sky.
         r_world = pos[idx[body]] if body is not None else np.zeros(3)
         t_s = WS.sim.t_s
-        frame = normalize_astro_frame(SYSTEM.astro_frame)
     return _sky_payload(r_world, t_s, body, mlim)
 
 
@@ -1322,6 +1512,7 @@ def _observation_or_404(name):
     raise HttpError(404, f"no observation point '{name}'")
 
 
+@_state_write
 def api_save_observation(body):
     if _evolution_active():
         raise HttpError(409, "推演进行中,不能编辑观察点")
@@ -1348,12 +1539,19 @@ def api_save_observation(body):
         points.append(p)
     else:
         points[found] = p
-    SYSTEM.observation_points = points
-    world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    previous = SYSTEM.observation_points
+    try:
+        SYSTEM.observation_points = points
+        world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    except Exception:
+        SYSTEM.observation_points = previous
+        WS.system.observation_points = previous
+        raise
     return {"ok": True, "point": p,
             "points": [dict(q) for q in SYSTEM.observation_points]}
 
 
+@_state_write
 def api_delete_observation(body):
     if _evolution_active():
         raise HttpError(409, "推演进行中,不能删除观察点")
@@ -1363,8 +1561,14 @@ def api_delete_observation(body):
     points = [p for p in SYSTEM.observation_points if p["name"] != name]
     if len(points) == len(SYSTEM.observation_points):
         raise HttpError(404, f"no observation point '{name}'")
-    SYSTEM.observation_points = points
-    world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    previous = SYSTEM.observation_points
+    try:
+        SYSTEM.observation_points = points
+        world_mod.save_world(WS.snapshot_for_save(), _world_path(CURRENT_WORLD))
+    except Exception:
+        SYSTEM.observation_points = previous
+        WS.system.observation_points = previous
+        raise
     return {"ok": True, "points": [dict(p) for p in points]}
 
 
@@ -1555,7 +1759,8 @@ HEARTBEAT_S = 5.0
 
 def _sse_frame(event: str, payload: dict) -> bytes:
     return (f"event: {event}\ndata: "
-            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            + json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                         separators=(",", ":"))
             + "\n\n").encode("utf-8")
 
 
@@ -1564,9 +1769,10 @@ def _sse_loop(h: "Handler") -> None:
     connection's own thread (ThreadingHTTPServer). Reads the global WS every
     tick, so world switches / cancel-rollbacks re-anchor automatically."""
     last_pose_t = None
-    last_hb = time.time()
+    last_generation = None
+    last_hb = time.monotonic()
     while True:
-        now = time.time()
+        now = time.monotonic()
         pose = None
         try:
             ws = WS
@@ -1574,14 +1780,17 @@ def _sse_loop(h: "Handler") -> None:
             if ws is not None:
                 with ws.lock:                    # microsecond hold: array copy
                     t_s = ws.sim.t_s
-                    if t_s != last_pose_t:
+                    generation = getattr(ws, "_generation", 0)
+                    if t_s != last_pose_t or generation != last_generation:
                         ps = ws.sim.sim.particles
                         pose = {"t_days": t_s / DAY,
+                                "generation": generation,
                                 "p": {n: [float(ps[i].x), float(ps[i].y), float(ps[i].z)]
                                       for n, i in ws.sim._index.items()}}
                 if pose is not None:
                     h.wfile.write(_sse_frame("pose", pose))
                     last_pose_t = t_s
+                    last_generation = generation
             if now - last_hb >= HEARTBEAT_S:
                 h.wfile.write(b": hb\n\n")
                 last_hb = now
@@ -1595,7 +1804,7 @@ def _sse_loop(h: "Handler") -> None:
         time.sleep(POSE_INTERVAL_S)
 
 
-def route_api(method: str, segs: list[str], query: dict, body: dict):
+def _route_api(method: str, segs: list[str], query: dict, body: dict):
     """Dispatch one /api request -> (payload, status). Raises HttpError."""
     tail = segs[1:]                                   # after "api"
     if method == "GET" and tail == ["system"]:
@@ -1680,6 +1889,30 @@ def route_api(method: str, segs: list[str], query: dict, body: dict):
     raise HttpError(404, "not found")
 
 
+def _read_only_post(tail: list[str]) -> bool:
+    if tail in (["pipeline"], ["star", "estimate"], ["star", "preview"],
+                ["add_body", "preview"], ["atmosphere"]):
+        return True
+    return (len(tail) == 3 and tail[0] == "body"
+            and tail[2] in ("structure", "temperature", "preview"))
+
+
+def _read_lease_post(tail: list[str]) -> bool:
+    # Job._ctl already serializes these controls. They must not wait behind a
+    # long temperature query that deliberately released Workspace.lock.
+    return (_read_only_post(tail) or tail in (
+        ["evolve", "pause"], ["evolve", "resume"], ["evolve", "speed"]))
+
+
+def route_api(method: str, segs: list[str], query: dict, body: dict):
+    """Dispatch under a consistent world lease, without serializing readers."""
+    tail = segs[1:]
+    writing = method == "POST" and not _read_lease_post(tail)
+    lease = _STATE_GATE.write() if writing else _STATE_GATE.read()
+    with lease:
+        return _route_api(method, segs, query, body)
+
+
 # ------------------------------------------------------------ HTTP layer ----
 _MIME_OVERRIDES = {
     ".html": "text/html; charset=utf-8",
@@ -1701,6 +1934,56 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):            # uvicorn-quiet, not silent
         log.debug("%s - %s", self.address_string(), fmt % args)
 
+    @staticmethod
+    def _valid_host_header(host: str | None) -> bool:
+        # Missing Host is tolerated for direct HTTP/1.0/test clients. Browsers
+        # always send it, so DNS-rebinding requests cannot evade this check.
+        if host is None:
+            return True
+        try:
+            parsed = urlsplit("http://" + host.strip())
+            if (parsed.username is not None or parsed.password is not None
+                    or parsed.path not in ("", "/") or parsed.query
+                    or parsed.fragment or parsed.port is not None
+                    and not 0 < parsed.port < 65536):
+                return False
+            return (parsed.hostname or "").lower() in (
+                "127.0.0.1", "localhost", "::1")
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _same_origin(origin: str, host: str | None) -> bool:
+        if host is None:
+            return False
+        try:
+            expected = urlsplit("http://" + host.strip())
+            actual = urlsplit(origin)
+            if (actual.scheme != "http" or actual.username is not None
+                    or actual.password is not None or actual.path not in ("", "/")
+                    or actual.query or actual.fragment):
+                return False
+            expected_port = expected.port or 80
+            actual_port = actual.port or 80
+            return ((actual.hostname or "").lower()
+                    == (expected.hostname or "").lower()
+                    and actual_port == expected_port)
+        except ValueError:
+            return False
+
+    def _check_request_security(self, method: str, segs: list[str]) -> None:
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) > 1 or not self._valid_host_header(self.headers.get("Host")):
+            self.close_connection = True
+            raise HttpError(403, "Host must identify the loopback server")
+        writing = method == "POST" and not _read_only_post(segs[1:])
+        origins = self.headers.get_all("Origin") or []
+        if writing and origins:
+            if (len(origins) != 1 or
+                    not self._same_origin(origins[0], self.headers.get("Host"))):
+                self.close_connection = True
+                raise HttpError(403, "cross-origin mutations are not allowed")
+
     # -- response helpers --
     def _send_bytes(self, data: bytes, status: int, content_type: str):
         self.send_response(status)
@@ -1718,16 +2001,32 @@ class Handler(BaseHTTPRequestHandler):
     def _send_json(self, obj, status: int = 200):
         # compact separators, matching the old FastAPI byte shape (and ~15%
         # smaller dense temperature payloads)
-        data = json.dumps(obj, ensure_ascii=False,
+        data = json.dumps(obj, ensure_ascii=False, allow_nan=False,
                           separators=(",", ":")).encode("utf-8")
         self._send_bytes(data, status, "application/json; charset=utf-8")
 
     # -- request handling --
+    MAX_JSON_BODY_BYTES = 1024 * 1024
+
     def _read_json_body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) > 1:
+            raise HttpError(400, "multiple Content-Length headers are not allowed")
+        if self.headers.get("Transfer-Encoding"):
+            raise HttpError(400, "transfer-encoded request bodies are not supported")
+        try:
+            length = int(lengths[0]) if lengths else 0
+        except (TypeError, ValueError):
+            raise HttpError(400, "Content-Length must be an integer")
+        if length < 0:
+            raise HttpError(400, "Content-Length must be nonnegative")
+        if length > self.MAX_JSON_BODY_BYTES:
+            raise HttpError(413, "request body is too large")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise HttpError(400, "truncated request body")
         if not raw.strip():
             return {}
         try:
@@ -1771,13 +2070,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             u = urlsplit(self.path)
             path = unquote(u.path)
+            segs = [s for s in path.split("/") if s != ""]
+            self._check_request_security(method, segs)
             if method == "GET" and path == "/api/stream":
                 self._serve_sse()                   # never returns normally
                 return
             if path.startswith("/api/"):
-                segs = [s for s in path.split("/") if s != ""]
                 query = parse_qs(u.query)
-                body = self._read_json_body() if method == "POST" else {}
+                try:
+                    body = self._read_json_body() if method == "POST" else {}
+                except HttpError:
+                    # Do not interpret unread/truncated body bytes as another
+                    # request on this keep-alive connection.
+                    self.close_connection = True
+                    raise
                 payload, status = route_api(method, segs, query, body)
                 self._send_json(payload, status)
             elif method in ("GET", "HEAD"):

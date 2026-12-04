@@ -166,6 +166,58 @@ def test_scrub_backward_and_repeat_determinism():
     assert el0.e == pytest.approx(0.05, abs=1e-3)
 
 
+def test_rewind_replaces_checkpoint_branch_without_mixing_mass_histories():
+    """Backward motion uses current masses and never leaves duplicate times."""
+    nb = NBodySimulation(two_body_system())
+    nb.integrate_to(120.0 * DAY)
+    nb.update_masses({"star": 0.5 * M_SUN})
+    nb.integrate_to(-20.0 * DAY)
+
+    assert all(a < b for a, b in zip(nb._cp_times, nb._cp_times[1:]))
+    star = nb._index["star"]
+    assert all(snap[0][star] == pytest.approx(0.5 * M_SUN)
+               for snap in nb._cp_snaps)
+
+    # An independent unarchived integration of the same new branch agrees with
+    # a checkpoint-restored query.  Mixing pre/post-event snapshots previously
+    # produced a 1.29 AU discrepancy around this negative-time query.
+    ref = NBodySimulation(two_body_system())
+    ref.integrate_to(120.0 * DAY, record_checkpoints=False)
+    ref.update_masses({"star": 0.5 * M_SUN})
+    ref.integrate_to(-20.0 * DAY, record_checkpoints=False)
+    ref.integrate_to(-10.0 * DAY, record_checkpoints=False)
+    got = nb.state_at(-10.0 * DAY)["planet"]
+    want = ref.live_state()["planet"]
+    assert np.allclose(got[0], want[0], rtol=0, atol=1e-6 * AU)
+    assert np.allclose(got[1], want[1], rtol=0, atol=1e-3)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, np.nan, np.inf, -np.inf])
+def test_invalid_timestep_and_checkpoint_cadence_are_rejected(value):
+    with pytest.raises(ValueError, match="dt_s"):
+        NBodySimulation(two_body_system(), dt_s=value)
+    with pytest.raises(ValueError, match="checkpoint_every_s"):
+        NBodySimulation(two_body_system(), checkpoint_every_s=value)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_nonfinite_integration_and_query_times_are_rejected(value):
+    nb = NBodySimulation(two_body_system())
+    with pytest.raises(ValueError, match="finite"):
+        nb.integrate_to(value)
+    with pytest.raises(ValueError, match="finite"):
+        nb.state_at(value)
+
+
+def test_empty_system_state_at_is_safe_and_non_destructive():
+    nb = NBodySimulation(System("empty"))
+    assert nb.state_at(100.0 * DAY) == {}
+    assert nb.t_s == 0.0
+    nb.integrate_to(10.0 * DAY)
+    assert nb.state_at(-10.0 * DAY) == {}
+    assert nb.t_s == 10.0 * DAY
+
+
 # --- 5. world-origin osculating elements (ADR-0016) ---------------------------
 def test_osculating_elements_roundtrip_vs_origin():
     """Elements -> placement -> osculating vs origin must round-trip at epoch."""

@@ -44,7 +44,7 @@ def _find_column_row(lines: list[str]) -> int:
 
 
 def load_track(path: Path) -> np.ndarray:
-    """Parse one .track.eep into a structured float array (age, Mini, logR, logL, logTeff, mdot)."""
+    """Parse one .track.eep, keeping initial and current mass distinct."""
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
     hdr = _find_column_row(lines)
@@ -64,13 +64,32 @@ def load_track(path: Path) -> np.ndarray:
     idx = {c: i for i, c in enumerate(cols)}
     age_col = "star_age" if "star_age" in idx else ("age" if "age" in idx else "log10_age")
     out = np.empty(len(data), dtype=[("age_yr", "f8"), ("mini", "f8"),
-                                     ("logR", "f8"), ("logL", "f8"),
-                                     ("logTeff", "f8"), ("mdot", "f8"), ("eep", "f8")])
+                                     ("mass", "f8"), ("logR", "f8"),
+                                     ("logL", "f8"), ("logTeff", "f8"),
+                                     ("mdot", "f8"), ("eep", "f8")])
     if age_col == "log10_age":
         out["age_yr"] = 10.0 ** data[:, idx[age_col]]
     else:
         out["age_yr"] = data[:, idx[age_col]]
-    out["mini"] = data[:, idx["initial_mass"]] if "initial_mass" in idx else data[:, idx["star_mass"]]
+    out["mass"] = data[:, idx["star_mass"]]
+    if "initial_mass" in idx:
+        out["mini"] = data[:, idx["initial_mass"]]
+    else:
+        # Shipped MIST v1.2 EEPs store Mini in the metadata immediately above
+        # the numbered column header, not as a data column.  The first retained
+        # star_mass is NOT Mini: massive stars can already have lost several
+        # percent of their initial mass by the 0.5 Myr parser cutoff.
+        initial_mass = None
+        for i in range(hdr - 1):
+            if lines[i].lstrip("# ").strip().startswith("initial_mass"):
+                fields = lines[i + 1].lstrip("# ").split()
+                if fields:
+                    initial_mass = float(fields[0])
+                    break
+        if initial_mass is None or not np.isfinite(initial_mass) \
+                or initial_mass <= 0.0:
+            raise ValueError(f"no valid initial_mass metadata in {path}")
+        out["mini"] = initial_mass
     out["logR"] = data[:, idx["log_R"]]
     out["logL"] = data[:, idx["log_L"]]
     out["logTeff"] = data[:, idx["log_Teff"]]
@@ -103,12 +122,19 @@ class MistGrid:
     Delaunay scatter interpolation is NOT - its triangles span wildly
     different ages between neighbouring tracks and corrupts R/L badly).
     """
-    cache_version = 2       # EEP-carrying parser; invalidates old pickles
+    cache_version = 3       # separate Mini/current mass; continuous endpoints
 
     _FIELDS = ("logR", "logL", "logTeff", "logm", "logmdot")
 
+    def __setstate__(self, state):
+        """Reject pre-v3 pickles even with loaders that only check version>=2."""
+        self.__dict__.update(state)
+        if not state.get("_initial_mass_metadata", False):
+            self.cache_version = 0
+
     def __init__(self, track_dirs: dict[float, Path]):
         """track_dirs: {feh_value: directory containing .track.eep files}."""
+        self._initial_mass_metadata = True
         self.fehs = sorted(track_dirs)
         # per feh: (minis_sorted, list per track of (logages, {field: values}))
         self._tracks: dict[float, tuple[np.ndarray, list]] = {}
@@ -126,7 +152,7 @@ class MistGrid:
                     "logR": tr["logR"][order],
                     "logL": tr["logL"][order],
                     "logTeff": tr["logTeff"][order],
-                    "logm": np.log10(tr["mini"][order]),
+                    "logm": np.log10(tr["mass"][order]),
                     # MESA reports dM/dt: negative during wind mass loss.
                     # Loss rate is quoted positive -> interpolate |mdot|.
                     "logmdot": np.log10(np.maximum(np.abs(tr["mdot"][order]), 1e-30)),
@@ -145,7 +171,11 @@ class MistGrid:
         minis, table = self._tracks[feh]
         use_m, use_v = [], {k: [] for k in self._FIELDS}
         for mi, (logages, entry) in zip(minis, table):
-            if logages[0] <= logage <= logages[-1]:
+            if logages[0] <= logage:
+                # np.interp intentionally holds an expired track at its final
+                # point.  Dropping it here made the initial-mass bracket jump
+                # to a surviving, still-evolving track and could manufacture a
+                # huge stellar mass increase immediately before final_point().
                 use_m.append(mi)
                 for k in self._FIELDS:
                     use_v[k].append(np.interp(logage, logages, entry[k]))
@@ -160,8 +190,8 @@ class MistGrid:
             logages = table[k][0]
             logage = float(np.clip(logage, logages[0], logages[-1]))
             return self._at_feh(feh, mini, logage)
-        # At ages where only a subset of tracks survives, clamp mass to the
-        # covered range (nearest grid point) rather than extrapolating.
+        # Before some tracks' first samples, clamp mass to the covered range
+        # (nearest grid point) rather than extrapolating their initial masses.
         mini_eval = float(np.clip(mini, use_m[0], use_m[-1]))
         if len(use_m) == 1:
             return np.array([use_v[k][0] for k in self._FIELDS])

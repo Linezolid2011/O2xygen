@@ -60,8 +60,9 @@ def test_ifmr_handoff_from_mist_last_point(grids):
     mist = MistGrid({0.0: ROOT / ".data" / "MIST" / "feh_p0.00",
                      0.25: ROOT / ".data" / "MIST" / "feh_p0.25"})
     final = mist.final_point(6.0, 0.0)
-    assert final["mass_msun"] == pytest.approx(1.2032585952180104, rel=1e-12)
-    assert final["age_yr"] == pytest.approx(0.07696121050248737 * 1e9)
+    # Corrected MIST initial-mass metadata (not the first current-mass sample).
+    assert final["mass_msun"] == pytest.approx(1.2032863445178927, rel=1e-12)
+    assert final["age_yr"] == pytest.approx(0.07696184293469097 * 1e9)
     got = evaluate_stellar(6.0, 0.0, 15.0e9, mist, wd, cool, {})
     expected = cool.evaluate(final["mass_msun"], 15.0e9 - final["age_yr"],
                              "thick")
