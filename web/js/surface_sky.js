@@ -6,6 +6,7 @@ import { blackbodyInfo, bvColor, bodySrgb, STAR_FIELD_VERTEX,
   STAR_FIELD_FRAGMENT, STAR_RADIANCE_UNIT, TONE_GLSL,
   photopicLuminance, clamp } from "./color.js";
 import { createCometVisuals } from "./comet_visual.js";
+import { MeteorShowerRenderer } from "./meteor_shower.js";
 
 const EARTH_FLUX = 1361.0;
 // Star visibility and atmospheric adaptation are separate display controls.
@@ -193,6 +194,7 @@ export class SurfaceSky {
     this.camera=new THREE.PerspectiveCamera(70,1,0.1,1e15);
     this.camera.position.set(0,0,0);
     this.worldScene=new THREE.Scene();
+    this.meteorShower=new MeteorShowerRenderer();
     this.starScene=new THREE.Scene();
     this.starScene.background=new THREE.Color(0x000000);
     this.starCamera=this.camera.clone();
@@ -290,6 +292,7 @@ export class SurfaceSky {
 
   setData(data) {
     this.data=data;
+    this.meteorShower.setData(data.meteor_showers??[],data.t_days*86400);
     if(this._bodyName!==data.point.body){
       this._bodyName=data.point.body;
       this.atmosphere=null;
@@ -543,6 +546,9 @@ export class SurfaceSky {
     r.autoClear=true;r.setClearColor(0x000000,0);
     r.setRenderTarget(this.target);r.clear();r.render(this.starScene,this.starCamera);
     r.setRenderTarget(this.bodyTarget);r.clear();r.render(this.worldScene,this.camera);
+    // Short-lived atmospheric emission is local to the observer: it joins the
+    // same HDR target after world geometry, without becoming a world particle.
+    this.meteorShower.render(r,this.camera);
     // Only this final pass performs exposure and display gamma conversion.
     r.setRenderTarget(oldTarget);r.clear();r.autoClear=false;
     r.render(this.screenScene,this.screenCamera);

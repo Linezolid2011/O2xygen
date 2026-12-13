@@ -1606,6 +1606,7 @@ def api_get_observation(query):
     radii = {n: (snap["stars"].get(n, {}).get("radius_m", SYSTEM.bodies[n].radius_m))
              for n in states}
     result, illumination, direct = [], {"total": 0.0}, {"total": 0.0}
+    meteor_showers = []
     atm = b.extra.get("atmosphere")
     optics = SphericalAtmosphere(b.radius_m, atm) if atm is not None else None
     east, north, up = frame["east"], frame["north"], frame["up"]
@@ -1641,6 +1642,17 @@ def api_get_observation(query):
                 observer_position=obs,
                 current_mass_kg=snap["bodies"][other.name]["m"],
                 spin=snap["spins"][other.name])
+            from o2xygen.meteor import meteor_shower_state
+            shower = meteor_shower_state(
+                other, b, tail_states, SYSTEM.stars(), obs,
+                (east, north, up), snap["spins"][b.name],
+                snap["t_days"] * DAY, has_atmosphere=atm is not None)
+            if shower["enabled"]:
+                shower["comet"] = other.name
+                radiant_angles = enu_angles(shower["radiant_enu"])
+                shower["radiant_altitude_deg"] = radiant_angles["altitude_deg"]
+                shower["radiant_azimuth_deg"] = radiant_angles["azimuth_deg"]
+                meteor_showers.append(shower)
         angles = enu_angles(enu)
         result.append({
             "name": other.name, "kind": other.kind,
@@ -1673,6 +1685,7 @@ def api_get_observation(query):
                         "reference_surface_k": atm["surface_temperature_k"] if atm else None,
                         "estimated_surface_k": local * greenhouse},
         "sky": sky,
+        "meteor_showers": meteor_showers,
     }
 
 

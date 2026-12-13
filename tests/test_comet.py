@@ -38,6 +38,8 @@ def test_defaults_initialize_dry_mass_without_mutating_input():
                    "dust_to_gas": 1.0, "activity_scale": 1.0,
                    "jet_anisotropy": 0.0, "jet_speed_m_s": 500.0,
                    "jet_direction": [0.0, 0.0, 1.0],
+                   "meteor_shower_enabled": False, "meteor_rate_per_h": 120.0,
+                   "stream_width_m": 1e9, "stream_seed": 0,
                    "dry_mass_kg": 100.0}
     assert "dry_mass_kg" not in normalize_comet_config(None)
 

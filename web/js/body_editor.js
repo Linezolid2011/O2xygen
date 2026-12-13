@@ -58,6 +58,14 @@ export function initBodyEditor({system,onCommitted,onDelete,onOpen,onClose}) {
           <label>Z<input id="ns-jet-z" type="number" step="any"></label>
         </div>
         <div class="note">喷流通过质心，只产生反向轨道冲量，不改变自转。旋转横向分量按整周解析平均；逸出物动量与角动量同步入账。</div>
+        <div class="sec-title">轨道流星体带 · 流星雨</div>
+        <label class="row-flex"><input type="checkbox" id="ns-meteor-enabled"> 启用流星体带与大气流星事件</label>
+        <div class="form-grid">
+          <label>峰值流星率 (颗/小时)<input id="ns-meteor-rate" type="number" min="0" max="100000" step="any"></label>
+          <label>流星体带宽度 (km)<input id="ns-stream-width" type="number" min="0" step="any"></label>
+          <label>确定性事件种子<input id="ns-stream-seed" type="number" min="0" max="2147483647" step="1"></label>
+        </div>
+        <div class="note">沿母彗星当前瞬时轨道预填稳态流星体带；仅在实际交汇且辐射点位于地平线上时，有大气观察点才出现流星。事件由固定 60 秒窗口确定性生成，不创建永久粒子，也不模拟混沌碎裂。</div>
       </section>
       <section class="editor-card"><div class="sec-title">自转（北极 = 自转轴方向）</div>
         <div class="form-grid"><label>周期 (h；0 = 不转)<input id="ns-period" type="number" step="any"></label>
@@ -151,6 +159,10 @@ export function initBodyEditor({system,onCommitted,onDelete,onOpen,onClose}) {
         jet_anisotropy:cometNumber("ns-jet-anisotropy"),
         jet_speed_m_s:cometNumber("ns-jet-speed"),
         jet_direction:["ns-jet-x","ns-jet-y","ns-jet-z"].map(cometNumber),
+        meteor_shower_enabled:$("ns-meteor-enabled").checked,
+        meteor_rate_per_h:cometNumber("ns-meteor-rate"),
+        stream_width_m:cometNumber("ns-stream-width")*1000,
+        stream_seed:cometNumber("ns-stream-seed"),
       };
       if(Object.values(comet).filter(x=>typeof x==="number").some(x=>!Number.isFinite(x))||
           comet.jet_direction.some(x=>!Number.isFinite(x)))
@@ -208,6 +220,10 @@ export function initBodyEditor({system,onCommitted,onDelete,onOpen,onClose}) {
         (c.jet_direction??[0,0,1]).forEach((value,i)=>{
           $(["ns-jet-x","ns-jet-y","ns-jet-z"][i]).value=value;
         });
+        $("ns-meteor-enabled").checked=c.meteor_shower_enabled??false;
+        $("ns-meteor-rate").value=c.meteor_rate_per_h??120.0;
+        $("ns-stream-width").value=(c.stream_width_m??1e9)/1000;
+        $("ns-stream-seed").value=c.stream_seed??0;
       }
       (b.extra?.color_rgb??DEFAULT_BODY_RGB).forEach((value,i)=>{
         $(`ns-color-${["r","g","b"][i]}`).value=Number((value*255).toFixed(2));

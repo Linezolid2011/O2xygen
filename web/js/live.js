@@ -508,6 +508,27 @@ export function initLiveMode({ system, onSelect, onEdit, onModalChange } = {}) {
     return sec;
   }
 
+  function renderMeteorShowers(showers, hasAtmosphere) {
+    if (!Array.isArray(showers) || !showers.length) return null;
+    const sec = section("流星体带 / 流星雨");
+    for (const shower of showers) {
+      if (!shower || typeof shower !== "object") continue;
+      const box = node("div", "live-meteor-shower");
+      box.append(node("div", "live-subsection-title", `${shower.comet ?? "彗星"} · ${shower.reference_star ?? "—"}`));
+      const status = shower.active ? "流星雨进行中" :
+        !shower.encounter ? "当前无有效交汇（或辐射点在地平线下）" :
+        !hasAtmosphere ? "存在几何交汇，但无大气发光" : "当前未激活";
+      kv(box, "状态", status, shower.active);
+      kv(box, "到流星体带距离", distance(shower.distance_m));
+      kv(box, "当前流星率", `${fmt(shower.rate_per_h, 2)} 颗/小时`);
+      const entrySpeed = finite(shower.entry_speed_m_s);
+      kv(box, "入射速度", entrySpeed == null ? "—" : `${fmt(entrySpeed / 1000, 3)} km/s`);
+      kv(box, "辐射点高度 / 方位", `${fmt(shower.radiant_altitude_deg, 2)}° / ${fmt(shower.radiant_azimuth_deg, 2)}°`);
+      sec.append(box);
+    }
+    return sec.childNodes.length ? sec : null;
+  }
+
   function renderObserverDetails(observer, worldPosition) {
     if (!observer || typeof observer !== "object") return null;
     const details = node("details", "live-observer-details");
@@ -552,6 +573,8 @@ export function initLiveMode({ system, onSelect, onEdit, onModalChange } = {}) {
 
     const sections = [base, temp, renderBodies(data.bodies), renderIllumination(data),
       renderAtmosphere(data.atmosphere)];
+    const meteor = renderMeteorShowers(data.meteor_showers, data.atmosphere != null);
+    if (meteor) sections.push(meteor);
     const observer = renderObserverDetails(data.observer, data.position_m);
     if (observer) sections.push(observer);
     contentEl.replaceChildren(...sections);

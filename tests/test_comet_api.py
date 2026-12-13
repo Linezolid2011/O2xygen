@@ -92,12 +92,18 @@ def test_activity_safe_edit_does_not_reset_current_inventory(comet_app):
                   "volatile_fraction": old["volatile_fraction"],
                   "dust_to_gas": old["dust_to_gas"], "activity_scale": 2.0,
                   "jet_anisotropy": 0.25, "jet_speed_m_s": 600.0,
-                  "jet_direction": [1.0, 0.0, 0.0]}})
+                  "jet_direction": [1.0, 0.0, 0.0],
+                  "meteor_shower_enabled": True, "meteor_rate_per_h": 240.0,
+                  "stream_width_m": 1e8, "stream_seed": 42}})
     new = result["body"]["extra"]["comet"]
     assert new["activity_scale"] == 2.0
     assert new["jet_anisotropy"] == 0.25
     assert new["jet_speed_m_s"] == 600.0
     assert new["jet_direction"] == [1.0, 0.0, 0.0]
+    assert new["meteor_shower_enabled"] is True
+    assert new["meteor_rate_per_h"] == 240.0
+    assert new["stream_width_m"] == 1e8
+    assert new["stream_seed"] == 42
     assert new["dry_mass_kg"] == dry
     assert app.WS.state_at(None)["bodies"]["C"]["m"] == current
     assert app.WS.sim.wind.mass_kg == wind_before
@@ -113,6 +119,7 @@ def test_activity_safe_edit_does_not_reset_current_inventory(comet_app):
 def test_live_observation_contains_authoritative_comet_tail_state(comet_app):
     app = comet_app
     data = app.api_get_observation({"name": ["O"]})
+    assert data["meteor_showers"] == []       # legacy config is opt-in
     comet = next(b for b in data["bodies"] if b["kind"] == COMET)
     assert comet["name"] == "C"
     assert comet["comet"]["active"] is True

@@ -109,6 +109,8 @@ def normalize_comet_config(data, mass_kg=None, reset_inventory: bool = False) ->
         if mass is not None and dry_mass > mass:
             raise ValueError("comet.dry_mass_kg must not exceed mass_kg")
         out["dry_mass_kg"] = float(dry_mass)
+    from .meteor import normalize_meteoroid_config
+    out.update(normalize_meteoroid_config(data))
     return out
 
 
